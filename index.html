@@ -3,210 +3,165 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#14062b" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <title>Sunset Chase — A Synthwave Drive</title>
-<link rel="stylesheet" href="style.css" />
+<link rel="icon" href="assets/icon-sun.svg" />
+<link rel="stylesheet" href="style.css?v=4" />
 </head>
 <body>
-
-  <!-- ============================================================
-       STAGE: the 16:9 letterboxed frame that contains everything.
-       Black bars fill unused space; #stage itself is always 16:9.
-       ============================================================ -->
   <div id="stage">
-
-    <!-- Main render surface -->
     <canvas id="game-canvas"></canvas>
+    <div id="fx"></div>
 
-    <!-- ============================ MAIN MENU ============================ -->
+    <!-- In-game display: score and distance left, speed right. The sun itself is the time left; the speed turns gold while it rises. -->
+    <div id="hud" hidden>
+      <div class="hud-left">
+        <div id="hud-score">0</div>
+        <div id="hud-km">0.0 km</div>
+        <div id="hud-combo-wrap"><span id="hud-combo">×1</span><i><b id="hud-combo-bar"></b></i></div>
+      </div>
+      <button class="hud-pause" data-action="pause" aria-label="Pause" tabindex="-1"></button>
+      <div class="hud-speed"><span id="hud-speed">0</span><small>km/h</small><i class="boost-bar"><b id="hud-boost"></b></i></div>
+      <div id="fork"><div class="fork-side left"><small>Keep left</small><span id="fork-left"></span></div><div class="fork-side right"><small>Keep right</small><span id="fork-right"></span></div></div>
+      <div id="last"><strong>Last light <b id="last-num"></b></strong><span id="last-text"></span><i><b id="last-bar"></b></i></div>
+      <div id="popups" aria-live="off"></div>
+      <div id="tip" role="status"></div>
+      <div id="banner"><strong id="banner-title"></strong><span id="banner-sub"></span></div>
+    </div>
+    <div id="toast" role="status"><strong id="toast-title"></strong><span id="toast-text"></span></div>
+
+    <div id="touch-controls" hidden>
+      <div id="touch-steer" aria-label="Slide to steer"><div id="touch-base"><div id="touch-knob"></div></div></div>
+      <div id="touch-boost" class="touch-btn"><b id="touch-boost-fill"></b><span>BOOST</span></div>
+      <div id="touch-brake" class="touch-btn"><span>DRIFT</span><small>brake</small></div>
+    </div>
+
     <section id="screen-menu" class="screen active">
-      <div class="menu-panel breathing-border">
-        <h1 class="logo">SUNSET <span>CHASE</span></h1>
-        <p class="tagline">an endless synthwave drive</p>
-        <nav class="menu-list">
-          <button data-action="start-drive" class="menu-btn primary">▶ Start Drive</button>
-          <button data-action="open-plate" class="menu-btn">🚘 Edit License Plate</button>
-          <button data-action="open-journey" class="menu-btn">📖 Journey Log</button>
-          <button data-action="open-settings" class="menu-btn">⚙ Settings</button>
-          <button data-action="open-help" class="menu-btn">❓ Help</button>
-        </nav>
-        <p class="menu-footer">Best distance: <span id="menu-best-distance">0.0</span> km</p>
-      </div>
-    </section>
-
-    <!-- ======================= LICENSE PLATE EDITOR ======================= -->
-    <section id="screen-plate" class="screen">
-      <div class="menu-panel breathing-border">
-        <h2>License Plate</h2>
-        <div class="plate-preview-wrap">
-          <div id="plate-preview" class="plate-preview">
-            <span id="plate-icon">🌴</span>
-            <span id="plate-text">SUNSET1</span>
+      <div class="menu-side">
+        <h1 class="logo"><span>Sunset</span><span>Chase</span></h1>
+        <p id="menu-best"></p>
+        <nav>
+          <button data-action="start" data-focus class="btn primary">Drive</button>
+          <button data-action="daily" class="btn">Daily road<small id="daily-sub"></small></button>
+          <button data-action="garage" class="btn">Garage</button>
+          <div class="btn-row">
+            <button data-action="journey" class="btn small">Journey</button>
+            <button data-action="settings" class="btn small">Settings</button>
+            <button data-action="help" class="btn small">Controls</button>
           </div>
-        </div>
-        <label class="field-label" for="plate-text-input">Plate Text (max 7 chars)</label>
-        <input id="plate-text-input" maxlength="7" class="text-input" value="SUNSET1" />
-
-        <label class="field-label">Plate Color</label>
-        <div id="plate-color-row" class="swatch-row"></div>
-
-        <label class="field-label">Icon</label>
-        <div id="plate-icon-row" class="swatch-row"></div>
-
-        <div class="dialog-actions">
-          <button data-action="save-plate" class="menu-btn primary">Save</button>
-          <button data-action="back-menu" class="menu-btn">Back</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- ============================ JOURNEY LOG =========================== -->
-    <section id="screen-journey" class="screen">
-      <div class="menu-panel breathing-border">
-        <h2>Journey Log</h2>
-        <ul class="stat-list">
-          <li><span>Best Run Distance</span><strong id="stat-best">0.0 km</strong></li>
-          <li><span>Lifetime KM Driven</span><strong id="stat-lifetime">0.0 km</strong></li>
-          <li><span>Longest Time Survived</span><strong id="stat-suspension">0:00</strong></li>
-          <li><span>Zones Visited</span><strong id="stat-zones">0 / 5</strong></li>
-          <li><span>Best Flow Streak</span><strong id="stat-streak">0s</strong></li>
-        </ul>
-        <div class="dialog-actions">
-          <button data-action="back-menu" class="menu-btn">Back</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- ============================== SETTINGS ============================ -->
-    <section id="screen-settings" class="screen">
-      <div class="menu-panel breathing-border">
-        <h2>Settings</h2>
-
-        <label class="field-label">Sound</label>
-        <button id="setting-sound-toggle" class="menu-btn sound-toggle-btn" data-action="toggle-sound">🔊 Sound On</button>
-
-        <label class="field-label">Visual Filter</label>
-        <div id="filter-row" class="swatch-row filter-row"></div>
-
-        <label class="field-label">Car Model</label>
-        <div id="car-model-row" class="swatch-row car-model-row"></div>
-
-        <div class="dialog-actions">
-          <button data-action="save-settings" class="menu-btn primary">Save</button>
-          <button data-action="back-menu" class="menu-btn">Back</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- ================================ HELP ============================== -->
-    <section id="screen-help" class="screen">
-      <div class="menu-panel breathing-border help-panel">
-        <h2>Help &amp; Tips</h2>
-        <div class="help-scroll">
-          <h3>Desktop Controls</h3>
-          <p>Arrow keys or WASD to steer &amp; accelerate. Space to brake. Gamepad left stick + triggers supported. Esc to pause.</p>
-          <h3>Mobile Controls</h3>
-          <p>Touch zones: lower-left steers left, lower-right steers right, bottom-right accelerates, upper-right brakes.</p>
-          <h3>Gameplay Tips</h3>
-          <p>Smooth, steady driving keeps the sun high. Harsh braking, swerving or going off-road speeds up the sunset. Long stretches of flow make the sun rise and the music bloom.</p>
-          <h3>Accessibility</h3>
-          <p>Visual filters can reduce glow intensity (Midnight Mode) for sensitive eyes. All text scales with viewport.</p>
-          <h3>Relaxation Mode: The Perfect Line</h3>
-          <p>Watch the 🎯 meter in the HUD — it fills as you settle into the dead-center of the lane at a steady speed. Once it's full, the sunset freezes completely. Drift off-line, brake hard, or stop and it starts sinking again.</p>
-        </div>
-        <div class="dialog-actions">
-          <button data-action="back-menu" class="menu-btn">Back</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- ============================== HUD (in-run) ========================= -->
-    <div id="hud" class="hidden">
-      <div class="hud-top">
-        <div class="hud-distance">🛣 <span id="hud-distance">0.0</span> km</div>
-        <div class="hud-speed">🏎 <span id="hud-speed">0</span> km/h</div>
-        <div class="hud-time">⏱ <span id="hud-time">0:00</span></div>
-        <div class="hud-zone" id="hud-zone">Palm Zone</div>
-        <div class="hud-meter hud-line-meter" id="hud-line-meter" title="Perfect Line: stay centered to hold the sunset">
-          <span class="hud-meter-icon">🎯</span>
-          <div class="hud-meter-bar"><div id="hud-line-fill" class="hud-meter-fill"></div></div>
-        </div>
-        <div class="hud-meter hud-sun-meter" id="hud-sun-meter" title="Sunset: time left before the sun fully sets">
-          <span class="hud-meter-icon">🌇</span>
-          <div class="hud-meter-bar"><div id="hud-sun-fill" class="hud-meter-fill"></div></div>
-        </div>
-      </div>
-      <button id="pause-btn" class="icon-btn" data-action="pause">❚❚</button>
-    </div>
-
-    <!-- ======================= PRE-RUN COUNTDOWN OVERLAY =================== -->
-    <div id="countdown-overlay" class="hidden">
-      <div class="countdown-panel">
-        <p class="countdown-goal">🎯 Hold a steady speed on the <strong>perfect drive line</strong> to stop the sun from setting — keep it locked for as long as you can!</p>
-        <p class="countdown-best" id="countdown-best"></p>
-      </div>
-      <div id="countdown-number">3</div>
-    </div>
-
-    <!-- ============================ TOUCH CONTROLS ========================= -->
-    <!-- Only shown on touch-primary devices (phones/tablets) — see UI.isTouchPrimaryDevice().
-         Icons (not text) mark each zone: chevrons for steering, stacked
-         up-chevrons for gas, an octagon "brake" glyph for braking. -->
-    <div id="touch-controls" class="hidden">
-      <div id="touch-left" class="touch-zone touch-left" aria-label="Steer left">
-        <svg viewBox="0 0 24 24" class="touch-icon"><path d="M15 4 L7 12 L15 20" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </div>
-      <div id="touch-right" class="touch-zone touch-right" aria-label="Steer right">
-        <svg viewBox="0 0 24 24" class="touch-icon"><path d="M9 4 L17 12 L9 20" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </div>
-      <div id="touch-brake" class="touch-zone touch-brake" aria-label="Brake">
-        <svg viewBox="0 0 24 24" class="touch-icon"><polygon points="8,1 16,1 23,8 23,16 16,23 8,23 1,16 1,8" fill="none" stroke="currentColor" stroke-width="2"/><text x="12" y="13.8" text-anchor="middle" font-size="5" font-weight="bold" fill="currentColor" font-family="sans-serif">STOP</text></svg>
-      </div>
-      <div id="touch-accel" class="touch-zone touch-accel" aria-label="Accelerate">
-        <svg viewBox="0 0 24 24" class="touch-icon"><path d="M12 3 L20 12 L15 12 L15 21 L9 21 L9 12 L4 12 Z" fill="currentColor"/></svg>
-      </div>
-    </div>
-
-    <!-- ============================== PAUSE MENU =========================== -->
-    <section id="screen-pause" class="screen">
-      <div class="menu-panel breathing-border">
-        <h2>Paused</h2>
-        <nav class="menu-list">
-          <button data-action="resume" class="menu-btn primary">Resume</button>
-          <button data-action="quit-to-menu" class="menu-btn">Quit to Menu</button>
         </nav>
       </div>
+      <div class="menu-missions"><h2>Missions</h2><ul id="menu-missions" class="missions"></ul></div>
     </section>
 
-    <!-- ============================= GAME OVER ============================= -->
-    <section id="screen-gameover" class="screen">
-      <div class="menu-panel breathing-border">
-        <h2 id="gameover-title">The Sun Has Set</h2>
-        <ul class="stat-list">
-          <li><span>Distance Driven</span><strong id="go-distance">0.0 km</strong></li>
-          <li><span>Time Survived</span><strong id="go-time">0:00</strong></li>
-          <li><span>Zones Visited</span><strong id="go-zones">0</strong></li>
-          <li><span>Best Flow Streak</span><strong id="go-streak">0s</strong></li>
-          <li><span>New Best?</span><strong id="go-newbest">—</strong></li>
-        </ul>
-        <div class="dialog-actions">
-          <button data-action="restart" class="menu-btn primary">Drive Again</button>
-          <button data-action="quit-to-menu" class="menu-btn">Main Menu</button>
+    <section id="screen-garage" class="screen dim">
+      <div class="garage">
+        <div class="garage-car">
+          <button data-action="prevCar" class="arrow" aria-label="Previous car">‹</button>
+          <canvas id="car-canvas"></canvas>
+          <button data-action="nextCar" class="arrow" aria-label="Next car">›</button>
+        </div>
+        <div class="garage-info">
+          <h2 id="car-name"></h2>
+          <p id="car-blurb"></p>
+          <ul id="car-stats" class="bars"></ul>
+          <label for="plate-input">Number plate</label>
+          <input id="plate-input" type="text" maxlength="7" autocomplete="off" spellcheck="false" />
+          <div id="plate-colors" class="swatches"></div>
+          <div id="plate-icons" class="swatches"></div>
+          <button data-action="back" data-focus class="btn primary">Done</button>
         </div>
       </div>
     </section>
 
-    <!-- =================== PORTRAIT MODE BLOCKING OVERLAY ================== -->
-    <div id="portrait-overlay">
-      <div class="rotate-icon">📱↻</div>
-      <p>Please rotate your device to landscape mode to play.</p>
-    </div>
+    <section id="screen-journey" class="screen dim">
+      <div class="panel">
+        <h2>Journey</h2>
+        <ul id="journey-stats" class="stats"></ul>
+        <ul id="journey-awards" class="awards"></ul>
+        <button data-action="back" data-focus class="btn primary">Back</button>
+      </div>
+    </section>
 
+    <section id="screen-settings" class="screen dim">
+      <div class="panel">
+        <h2>Settings</h2>
+        <label class="line">Music<input id="set-music" type="range" min="0" max="100" /></label>
+        <label class="line">Effects<input id="set-sfx" type="range" min="0" max="100" /></label>
+        <label class="line">Accelerate automatically<input id="set-autogas" type="checkbox" /></label>
+        <div class="line wrap">Visual filter<div id="filter-row" class="chips"></div></div>
+        <button data-action="fullscreen" class="btn small">Full screen</button>
+        <button data-action="back" data-focus class="btn primary">Done</button>
+      </div>
+    </section>
+
+    <section id="screen-help" class="screen dim">
+      <div class="panel">
+        <h2>Controls</h2>
+        <table class="keys">
+          <tr><th></th><th>Keyboard</th><th>Gamepad</th><th>Touch</th></tr>
+          <tr><td>Steer</td><td>← → or A D</td><td>Left stick</td><td>Slide left thumb</td></tr>
+          <tr><td>Gas</td><td>↑ or W</td><td>Right trigger</td><td>Automatic</td></tr>
+          <tr><td>Brake / drift</td><td>Space or ↓</td><td>Left trigger</td><td>DRIFT button</td></tr>
+          <tr><td>Boost</td><td>Shift or X</td><td>X</td><td>BOOST button</td></tr>
+          <tr><td>Pause</td><td>Esc</td><td>Start</td><td>Pause button</td></tr>
+          <tr><td>Restart</td><td>R</td><td>Back</td><td></td></tr>
+        </table>
+        <p>Your speed holds the sun up. Cruising, it sinks slowly. Boosting lifts it. Crashing, leaving the road or crawling lets it drop. Near misses, drifts, clean corners and checkpoints fill the boost. Reach the ocean after 10 km.</p>
+        <button data-action="back" data-focus class="btn primary">Back</button>
+      </div>
+    </section>
+
+    <section id="screen-pause" class="screen dim">
+      <div class="panel">
+        <h2>Paused</h2>
+        <ul id="pause-missions" class="missions"></ul>
+        <button data-action="resume" data-focus class="btn primary">Resume</button>
+        <div class="btn-row">
+          <button data-action="restart" class="btn small">Restart</button>
+          <button data-action="settings" class="btn small">Settings</button>
+          <button data-action="menu" class="btn small">Main menu</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="screen-arrive" class="screen">
+      <div class="panel">
+        <h2>The ocean</h2>
+        <p id="arrive-text"></p>
+        <button data-action="night" data-focus class="btn primary">Drive into the night</button>
+        <button data-action="finish" class="btn small">Finish here</button>
+      </div>
+    </section>
+
+    <section id="screen-gameover" class="screen dim">
+      <div class="panel results">
+        <p id="over-reason"></p>
+        <div id="over-score"></div>
+        <p id="over-best"></p>
+        <ul id="over-stats" class="cells"></ul>
+        <ul id="over-missions" class="missions"></ul>
+        <p id="over-note"></p>
+        <button data-action="restart" data-focus class="btn primary">Drive again</button>
+        <div class="btn-row">
+          <button data-action="garage" class="btn small">Garage</button>
+          <button data-action="menu" class="btn small">Main menu</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="portrait" hidden><div class="phone"></div><p>Turn your phone sideways to drive</p></div>
   </div>
 
-  <script src="controls.js"></script>
-  <script src="audio.js"></script>
-  <script src="world.js"></script>
-  <script src="ui.js"></script>
-  <script src="game.js"></script>
+  <script src="util.js?v=4"></script>
+  <script src="controls.js?v=4"></script>
+  <script src="audio.js?v=4"></script>
+  <script src="car.js?v=4"></script>
+  <script src="sprites.js?v=4"></script>
+  <script src="world.js?v=4"></script>
+  <script src="ui.js?v=4"></script>
+  <script src="game.js?v=4"></script>
 </body>
 </html>

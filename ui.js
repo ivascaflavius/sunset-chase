@@ -1,376 +1,331 @@
 /* =========================================================================
    SUNSET CHASE — ui.js
-   All DOM-facing UI: screen navigation, main menu, license plate editor,
-   journey log / stats, settings, help, pause & game-over screens, and the
-   portrait-mode blocking overlay. Persists progression data to LocalStorage.
-
-   game.js calls into UI.* to show the HUD, update stats, and react to
-   button clicks (via a small pub/sub `onAction` callback registry).
+   Menus, garage, results and the in-game display, plus everything that is
+   saved between visits (localStorage): records, missions, cars, the daily.
    ========================================================================= */
 
 const UI = (() => {
-
-  const STORAGE_KEY = 'sunsetchase_save_v1';
-
-  const PLATE_COLORS = ['#ffffff', '#ffe27a', '#ff8c42', '#2de2e6', '#7b2ff7', '#111111'];
+  const KEY = 'sunsetchase_save_v1';
+  const $ = (id) => document.getElementById(id);
+  const CARS = Object.keys(CarArt.PLAYER_CARS).sort((a, b) => CarArt.PLAYER_CARS[a].stars - CarArt.PLAYER_CARS[b].stars);
+  const PLATE_COLORS = ['#ffffff', '#ffe27a', '#ff8c42', '#2de2e6', '#b9a2ff', '#111111'];
   const PLATE_ICONS = ['🌴', '🌵', '☀️', '🏙️'];
-  const CAR_MODELS = [
-    { id: 'testarossa', label: 'Testarossa Style', icon: 'assets/car-testarossa.svg' },
-    { id: 'countach', label: 'Countach Style', icon: 'assets/car-countach.svg' },
-    { id: '944', label: 'Porsche 944 Style', icon: 'assets/car-944.svg' },
-    { id: 'delorean', label: 'DeLorean Style', icon: 'assets/car-delorean.svg' },
-  ];
-  const VISUAL_FILTERS = [
-    { id: 'none', label: 'None', icon: '◻' },
-    { id: 'bloom', label: 'Neon Bloom', icon: '✨' },
-    { id: 'midnight', label: 'Midnight', icon: '🌙' },
-    { id: 'scanlines', label: 'VHS', icon: '📼' },
-    { id: 'pastel', label: 'Pastel', icon: '🌸' },
-    { id: 'purple', label: 'Deep Purple', icon: '🔮' },
+  const FILTERS = [['none', 'None'], ['bloom', 'Neon'], ['midnight', 'Midnight'], ['scanlines', 'VHS'], ['pastel', 'Pastel'], ['purple', 'Purple']];
+
+  // Missions grow harder each time you finish one of that kind.
+  const MISSIONS = {
+    near: { text: (n) => `Get ${n} near misses in one run`, goal: (l) => 6 + l * 5 },
+    pass: { text: (n) => `Overtake ${n} cars in one run`, goal: (l) => 30 + l * 25 },
+    corner: { text: (n) => `Take ${n} clean corners in one run`, goal: (l) => 4 + l * 3 },
+    drift: { text: (n) => `Drift for ${n} seconds in one run`, goal: (l) => 5 + l * 5 },
+    combo: { text: (n) => `Reach a ×${n} combo`, goal: (l) => Math.min(8, 4 + l) },
+    boost: { text: (n) => `Boost for ${n} seconds in one run`, goal: (l) => 6 + l * 5 },
+    stage: { text: (n) => `Pass ${n} checkpoint${n > 1 ? 's' : ''} in one run`, goal: (l) => 2 + l },
+    clean: { text: (n) => `Drive ${n} km without a crash`, goal: (l) => 2 + l },
+    score: { text: (n) => `Score ${n.toLocaleString('en')} in one run`, goal: (l) => 15000 + l * 15000 },
+  };
+  const ACHIEVEMENTS = [
+    ['first_sunset', 'First drive', (s) => s.runs > 0 || s.lifetimeKm > 0],
+    ['ten_km', '10 km driven', (s) => s.lifetimeKm >= 10],
+    ['hundred_km', '100 km driven', (s) => s.lifetimeKm >= 100],
+    ['flow_master', 'Reached a ×8 combo', (s) => s.bestCombo >= 8],
+    ['nightfall', 'Saw the neon city', (s) => s.zonesEverVisited.includes('Nightfall Zone')],
+    ['ocean', 'Reached the ocean', (s) => s.oceans > 0],
+    ['all_zones', 'Visited every zone', (s) => World.ZONES.every((z) => s.zonesEverVisited.includes(z))],
+    ['collector', 'Unlocked every car', (s) => CARS.every((c) => owned(c, s))],
   ];
 
   let save = null;
-  let actionHandlers = {};
-  let previewFilter = null; // in-progress (unsaved) filter selection while Settings is open
+  const handlers = {};
+  const on = (n, f) => { handlers[n] = f; };
+  const fire = (n, a) => handlers[n] && handlers[n](a);
+  const isTouch = () => navigator.maxTouchPoints > 0 && window.matchMedia('(pointer: coarse)').matches;
 
-  // ----- Persistence ------------------------------------------------------
-  function defaultSave() {
+  // ----- Saved data ------------------------------------------------------------------
+  function defaults() {
     return {
       plate: { text: 'SUNSET1', color: PLATE_COLORS[0], icon: PLATE_ICONS[0] },
-      settings: { soundOn: true, filter: 'none', car: 'testarossa' },
-      bestDistanceKm: 0,
-      lifetimeKm: 0,
-      suspensionBest: 0, // seconds
-      streakBest: 0,     // seconds
-      zonesEverVisited: [],
+      settings: { music: 0.7, sfx: 0.8, muted: false, filter: 'none', car: 'testarossa', autoGas: isTouch() },
+      bestDistanceKm: 0, bestScore: 0, bestCombo: 1, lifetimeKm: 0, runs: 0, zonesEverVisited: [], achievements: [],
+      oceans: 0, bestOceanTime: 0, stars: 0, levels: {}, missions: [], cars: ['testarossa'], tutorialDone: false, daily: null,
     };
   }
-
   function load() {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      save = raw ? Object.assign(defaultSave(), JSON.parse(raw)) : defaultSave();
-      // Nested-merge settings so older saves (which may lack newer fields, or
-      // still carry now-removed ones like "music"/"curvature") don't clobber
-      // the current settings shape.
-      save.settings = Object.assign(defaultSave().settings, save.settings);
-    } catch (e) {
-      save = defaultSave();
+    const d = defaults();
+    let old = null;
+    try { old = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { /* unreadable save: start fresh */ }
+    save = Object.assign({}, d, old);
+    save.settings = Object.assign({}, d.settings, old && old.settings);
+    save.plate = Object.assign({}, d.plate, old && old.plate);
+    if (old && old.settings && old.settings.soundOn === false) { save.settings.muted = true; delete save.settings.soundOn; }
+    if (!CarArt.PLAYER_CARS[save.settings.car]) save.settings.car = 'testarossa';
+    if (!save.cars.includes(save.settings.car)) save.cars.push(save.settings.car); // keep a car chosen before unlocks existed
+    fillMissions();
+  }
+  function persist() { try { localStorage.setItem(KEY, JSON.stringify(save)); } catch (e) { /* storage full or blocked */ } }
+  const owned = (c, s = save) => s.cars.includes(c) || s.stars >= CarArt.PLAYER_CARS[c].stars;
+
+  function fillMissions() {
+    save.missions = save.missions.filter((m) => MISSIONS[m.kind] && !m.done);
+    const kinds = Object.keys(MISSIONS);
+    // Gentle, teachable ones first; random after that
+    const starter = ['near', 'stage', 'corner'];
+    while (save.missions.length < 3) {
+      const free = kinds.filter((k) => !save.missions.some((m) => m.kind === k));
+      const kind = save.stars === 0 ? starter.find((k) => free.includes(k)) || free[0] : free[Math.floor(Math.random() * free.length)];
+      save.missions.push({ kind, goal: MISSIONS[kind].goal(save.levels[kind] || 0), best: 0, done: false });
     }
-    return save;
   }
-
-  function persist() {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(save)); } catch (e) { /* ignore quota errors */ }
-  }
-
-  function getSave() { return save; }
-
-  function recordRunResult({ distanceKm, suspensionSeconds, streakSeconds, zonesVisited }) {
-    save.lifetimeKm += distanceKm;
-    if (distanceKm > save.bestDistanceKm) save.bestDistanceKm = distanceKm;
-    if (suspensionSeconds > save.suspensionBest) save.suspensionBest = suspensionSeconds;
-    if (streakSeconds > save.streakBest) save.streakBest = streakSeconds;
-    zonesVisited.forEach((z) => { if (!save.zonesEverVisited.includes(z)) save.zonesEverVisited.push(z); });
-    persist();
-  }
-
-  // ----- Screen navigation -------------------------------------------------
-  const screens = ['menu', 'plate', 'journey', 'settings', 'help', 'pause', 'gameover'];
-
-  function showScreen(name) {
-    screens.forEach((s) => {
-      const el = document.getElementById('screen-' + s);
-      if (el) el.classList.toggle('active', s === name);
+  const missionText = (m) => MISSIONS[m.kind].text(m.goal);
+  function checkMissions(n, onDone) {
+    save.missions.forEach((m) => {
+      if (m.done) return;
+      m.now = n[m.kind];
+      if (m.now >= m.goal) { m.done = true; save.stars++; save.levels[m.kind] = (save.levels[m.kind] || 0) + 1; persist(); onDone(missionText(m)); }
     });
   }
 
-  function hideAllScreens() {
-    screens.forEach((s) => document.getElementById('screen-' + s).classList.remove('active'));
-  }
+  // ----- Daily road --------------------------------------------------------------------
+  const today = () => { const d = new Date(); return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate(); };
+  const dailySeed = () => Util.hash(today(), 777);
+  const dailyLabel = () => new Date().toLocaleDateString('en', { day: 'numeric', month: 'long' });
+  const dailyGhost = () => (save.daily && save.daily.date === today() ? save.daily : null);
 
-  // ----- Wiring -------------------------------------------------------------
-  function on(action, handler) { actionHandlers[action] = handler; }
-
-  function bindButtons() {
-    document.querySelectorAll('[data-action]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const action = btn.getAttribute('data-action');
-        handleAction(action);
-      });
-    });
-  }
-
-  function handleAction(action) {
-    switch (action) {
-      case 'start-drive': showScreen(null); actionHandlers.startDrive && actionHandlers.startDrive(); break;
-      case 'open-plate': renderPlateEditor(); showScreen('plate'); break;
-      case 'open-journey': renderJourneyLog(); showScreen('journey'); break;
-      case 'open-settings': loadSettingsIntoForm(); showScreen('settings'); break;
-      case 'open-help': showScreen('help'); break;
-      case 'toggle-sound': toggleSound(); break;
-      case 'back-menu': applyVisualFilter(save.settings.filter); renderMenu(); showScreen('menu'); break;
-      case 'save-plate': savePlateFromForm(); renderMenu(); showScreen('menu'); break;
-      case 'save-settings': saveSettingsFromForm(); actionHandlers.settingsChanged && actionHandlers.settingsChanged(save.settings); renderMenu(); showScreen('menu'); break;
-      case 'pause': actionHandlers.pauseRequested && actionHandlers.pauseRequested(); break;
-      case 'resume': actionHandlers.resumeRequested && actionHandlers.resumeRequested(); break;
-      case 'quit-to-menu': actionHandlers.quitRequested && actionHandlers.quitRequested(); renderMenu(); showScreen('menu'); break;
-      case 'restart': showScreen(null); actionHandlers.restartRequested && actionHandlers.restartRequested(); break;
-      default: break;
+  function recordRun(r) {
+    const before = { km: save.bestDistanceKm, score: save.bestScore };
+    const hadCars = CARS.filter((c) => save.cars.includes(c));
+    save.runs++; save.lifetimeKm += r.km;
+    if (r.won) { save.oceans++; save.bestOceanTime = save.bestOceanTime ? Math.min(save.bestOceanTime, r.oceanTime) : r.oceanTime; }
+    save.bestDistanceKm = Math.max(save.bestDistanceKm, r.km);
+    save.bestScore = Math.max(save.bestScore, r.score);
+    save.bestCombo = Math.max(save.bestCombo, r.n.combo);
+    r.route.forEach((z) => { if (!save.zonesEverVisited.includes(z)) save.zonesEverVisited.push(z); });
+    CARS.forEach((c) => { if (owned(c) && !save.cars.includes(c)) save.cars.push(c); });
+    let dailyBest = null;
+    if (r.daily) {
+      const g = dailyGhost();
+      dailyBest = g ? g.km : 0;
+      if (!g || r.km > g.km) save.daily = { date: today(), km: r.km, score: r.score, trace: r.trace.slice(0, 9000), sides: r.sides, car: save.settings.car };
     }
+    ACHIEVEMENTS.forEach(([id, , test]) => { if (!save.achievements.includes(id) && test(save)) save.achievements.push(id); });
+    const missions = save.missions.map((m) => ({ text: missionText(m), done: m.done, now: Math.min(m.now || 0, m.goal), goal: m.goal }));
+    const unlocked = CARS.filter((c) => save.cars.includes(c) && !hadCars.includes(c));
+    save.missions.forEach((m) => { m.now = 0; });
+    fillMissions(); persist();
+    return { ...r, before, missions, unlocked, dailyBest };
   }
 
-  // ----- Main menu -----------------------------------------------------------
+  // ----- Screens ------------------------------------------------------------------------------
+  let current = 'menu', trail = [];
+  function showScreen(name, keepTrail) {
+    if (!keepTrail) trail = [];
+    current = name;
+    document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('active', s.id === 'screen-' + name));
+    if (name === 'menu') renderMenu();
+    if (name === 'garage') renderGarage();
+    if (name === 'journey') renderJourney();
+    if (name === 'settings') renderSettings();
+    if (!name) { if (document.activeElement) document.activeElement.blur(); return; }
+    // Wait a moment on the results, so a held key doesn't press the button
+    const focus = () => { if (current === name) { const b = document.querySelector(`#screen-${name} [data-focus]`); if (b) b.focus({ preventScroll: true }); } };
+    if (name === 'gameover') setTimeout(focus, 700); else focus();
+  }
+  function open(name) { trail.push(current); showScreen(name, true); }
+  // Returns true if there was a previous screen to go back to.
+  function back() { if (!trail.length) return false; const to = trail.pop(); persist(); showScreen(to, true); return true; }
+
+  const ACTIONS = {
+    start: () => fire('start'), daily: () => fire('daily'), restart: () => fire('restart'), pause: () => fire('pause'), resume: () => fire('resume'), menu: () => fire('menu'),
+    night: () => fire('night'), finish: () => fire('finish'),
+    garage: () => open('garage'), journey: () => open('journey'), settings: () => open('settings'), help: () => open('help'), back,
+    prevCar: () => menuSide(-1), nextCar: () => menuSide(1), fullscreen,
+  };
+  function fullscreen() {
+    const d = document;
+    if (d.fullscreenElement) d.exitFullscreen();
+    else if (d.documentElement.requestFullscreen) d.documentElement.requestFullscreen().then(() => screen.orientation && screen.orientation.lock && screen.orientation.lock('landscape').catch(() => {})).catch(() => {});
+  }
+
+  function focusables() { return [...document.querySelectorAll('.screen.active button, .screen.active input, .screen.active [tabindex]')].filter((e) => !e.disabled && e.offsetParent); }
+  function menuMove(d) {
+    const l = focusables(); if (!l.length) return;
+    const i = l.indexOf(document.activeElement);
+    l[i < 0 ? 0 : (i + d + l.length) % l.length].focus();
+  }
+  function confirm() { const e = document.activeElement; if (e && e.click && e !== document.body) e.click(); }
+  function menuSide(d) {
+    if (current !== 'garage' || (document.activeElement && document.activeElement.type === 'text')) return;
+    shown = (shown + d + CARS.length) % CARS.length; pickCar(); renderGarage();
+  }
+
   function renderMenu() {
-    document.getElementById('menu-best-distance').textContent = save.bestDistanceKm.toFixed(1);
+    $('menu-best').textContent = save.bestScore ? `Best ${save.bestScore.toLocaleString('en')}  ·  ${save.bestDistanceKm.toFixed(1)} km` : save.bestDistanceKm ? `Best ${save.bestDistanceKm.toFixed(1)} km` : 'Your first drive awaits';
+    const g = dailyGhost();
+    $('daily-sub').textContent = g ? `${dailyLabel()} · your best ${g.km.toFixed(1)} km` : `${dailyLabel()} · not driven yet`;
+    renderMissions($('menu-missions'));
   }
-
-  // ----- License plate editor -------------------------------------------------
-  function renderPlateEditor() {
-    const textInput = document.getElementById('plate-text-input');
-    textInput.value = save.plate.text;
-    updatePlatePreview();
-
-    const colorRow = document.getElementById('plate-color-row');
-    colorRow.innerHTML = '';
-    PLATE_COLORS.forEach((c) => {
-      const sw = document.createElement('div');
-      sw.className = 'swatch' + (c === save.plate.color ? ' selected' : '');
-      sw.style.background = c;
-      sw.addEventListener('click', () => {
-        save.plate.color = c;
-        [...colorRow.children].forEach((el) => el.classList.remove('selected'));
-        sw.classList.add('selected');
-        updatePlatePreview();
-      });
-      colorRow.appendChild(sw);
-    });
-
-    const iconRow = document.getElementById('plate-icon-row');
-    iconRow.innerHTML = '';
-    PLATE_ICONS.forEach((ic) => {
-      const sw = document.createElement('div');
-      sw.className = 'swatch' + (ic === save.plate.icon ? ' selected' : '');
-      sw.textContent = ic;
-      sw.addEventListener('click', () => {
-        save.plate.icon = ic;
-        [...iconRow.children].forEach((el) => el.classList.remove('selected'));
-        sw.classList.add('selected');
-        updatePlatePreview();
-      });
-      iconRow.appendChild(sw);
-    });
-
-    textInput.oninput = () => {
-      save.plate.text = textInput.value.toUpperCase().slice(0, 7);
-      updatePlatePreview();
-    };
-  }
-
-  function updatePlatePreview() {
-    const preview = document.getElementById('plate-preview');
-    preview.style.background = save.plate.color;
-    preview.style.color = (save.plate.color === '#111111') ? '#eee' : '#111';
-    document.getElementById('plate-icon').textContent = save.plate.icon;
-    document.getElementById('plate-text').textContent = save.plate.text || 'SUNSET1';
-  }
-
-  function savePlateFromForm() {
-    const textInput = document.getElementById('plate-text-input');
-    save.plate.text = (textInput.value || 'SUNSET1').toUpperCase().slice(0, 7);
-    persist();
-  }
-
-  // Formats seconds as m:ss for HUD/stat display.
-  function formatTime(totalSeconds) {
-    const s = Math.max(0, Math.round(totalSeconds));
-    const m = Math.floor(s / 60);
-    const r = s % 60;
-    return m + ':' + String(r).padStart(2, '0');
-  }
-
-  // ----- Journey log ------------------------------------------------------
-  function renderJourneyLog() {
-    document.getElementById('stat-best').textContent = save.bestDistanceKm.toFixed(1) + ' km';
-    document.getElementById('stat-lifetime').textContent = save.lifetimeKm.toFixed(1) + ' km';
-    document.getElementById('stat-suspension').textContent = formatTime(save.suspensionBest);
-    document.getElementById('stat-zones').textContent = save.zonesEverVisited.length + ' / ' + World.ZONES.length;
-    document.getElementById('stat-streak').textContent = Math.round(save.streakBest) + 's';
-  }
-
-  // ----- Settings ----------------------------------------------------------
-  function loadSettingsIntoForm() {
-    renderSoundToggle();
-    renderFilterRow();
-    renderCarModelRow();
-  }
-
-  // Updates the sound toggle button's label/state to reflect save.settings.soundOn.
-  function renderSoundToggle() {
-    const btn = document.getElementById('setting-sound-toggle');
-    btn.textContent = save.settings.soundOn ? '🔊 Sound On' : '🔇 Sound Off';
-    btn.classList.toggle('sound-off', !save.settings.soundOn);
-  }
-
-  // Instantly flips the mute state — takes effect immediately (not gated
-  // behind the Save button) since it's a simple, low-stakes on/off toggle.
-  function toggleSound() {
-    save.settings.soundOn = !save.settings.soundOn;
-    renderSoundToggle();
-    persist();
-    actionHandlers.settingsChanged && actionHandlers.settingsChanged(save.settings);
-  }
-
-  // Renders the visual-filter picker as color/gradient swatches with a
-  // representative icon, so players can see a hint of each look instead of
-  // picking a name from a plain dropdown.
-  function renderFilterRow() {
-    previewFilter = save.settings.filter;
-    const row = document.getElementById('filter-row');
-    row.innerHTML = '';
-    VISUAL_FILTERS.forEach((f) => {
-      const sw = document.createElement('div');
-      sw.className = `filter-swatch filter-swatch-${f.id}` + (f.id === save.settings.filter ? ' selected' : '');
-      sw.title = f.label;
-      sw.innerHTML = `<span>${f.icon}</span><span class="label">${f.label}</span>`;
-      sw.addEventListener('click', () => {
-        previewFilter = f.id;
-        [...row.children].forEach((el) => el.classList.remove('selected'));
-        sw.classList.add('selected');
-        applyVisualFilter(f.id); // live preview while in Settings, not yet persisted
-      });
-      row.appendChild(sw);
+  function renderMissions(el, list) {
+    el.innerHTML = '';
+    (list || save.missions.map((m) => ({ text: missionText(m), done: m.done, now: Math.min(m.now || 0, m.goal), goal: m.goal }))).forEach((m) => {
+      const li = document.createElement('li');
+      li.className = m.done ? 'done' : '';
+      const t = document.createElement('span'); t.textContent = m.text;
+      const p = document.createElement('em');
+      p.textContent = m.done ? 'Done ★' : m.now ? `${m.now < 10 && m.now % 1 ? m.now.toFixed(1) : Math.floor(m.now).toLocaleString('en')} / ${m.goal.toLocaleString('en')}` : '';
+      li.append(t, p); el.append(li);
     });
   }
 
-  // Renders the visual car-model picker using the SVG side-profile icons from
-  // assets/, so players can actually see the silhouette they're choosing
-  // instead of picking a name from a plain dropdown.
-  function renderCarModelRow() {
-    const row = document.getElementById('car-model-row');
-    row.innerHTML = '';
-    CAR_MODELS.forEach((m) => {
-      const sw = document.createElement('div');
-      sw.className = 'car-swatch' + (m.id === save.settings.car ? ' selected' : '');
-      sw.title = m.label;
-      const img = document.createElement('img');
-      img.src = m.icon;
-      img.alt = m.label;
-      sw.appendChild(img);
-      sw.addEventListener('click', () => {
-        save.settings.car = m.id;
-        [...row.children].forEach((el) => el.classList.remove('selected'));
-        sw.classList.add('selected');
-      });
-      row.appendChild(sw);
+  // ----- Garage ---------------------------------------------------------------------------------
+  let shown = 0;
+  function pickCar() { const c = CARS[shown]; if (owned(c)) { save.settings.car = c; persist(); fire('car'); } }
+  function renderGarage() {
+    const id = CARS[shown], car = CarArt.PLAYER_CARS[id], have = owned(id);
+    $('car-name').textContent = car.label;
+    $('car-blurb').textContent = have ? car.blurb : `Complete ${car.stars} missions to unlock (${save.stars} so far)`;
+    $('screen-garage').classList.toggle('locked', !have);
+    const rows = [['Top speed', car.stats.top, 0.85, 1.1], ['Acceleration', car.stats.accel, 0.85, 1.1], ['Grip', car.stats.grip, 0.75, 1.22], ['Boost', car.stats.boost, 0.6, 1.4]];
+    $('car-stats').innerHTML = rows.map(([n, v, a, b]) => `<li><span>${n}</span><i><b style="width:${Math.round(((v - a) / (b - a)) * 100)}%"></b></i></li>`).join('');
+    $('plate-input').value = save.plate.text;
+    swatches($('plate-colors'), PLATE_COLORS, 'color', (b, c) => { b.style.background = c; b.setAttribute('aria-label', 'Plate colour ' + c); });
+    swatches($('plate-icons'), PLATE_ICONS, 'icon', (b, c) => { b.textContent = c; });
+  }
+  function swatches(el, list, key, dress) {
+    el.innerHTML = '';
+    list.forEach((c) => {
+      const b = document.createElement('button');
+      b.className = 'swatch' + (save.plate[key] === c ? ' selected' : '');
+      dress(b, c);
+      b.addEventListener('click', () => { save.plate[key] = c; persist(); fire('click'); [...el.children].forEach((o) => o.classList.toggle('selected', o === b)); });
+      el.append(b);
     });
   }
-
-  function saveSettingsFromForm() {
-    save.settings.filter = previewFilter;
-    persist();
-    applyVisualFilter(save.settings.filter);
+  function tick(t) { // the turning car in the garage: the same model you drive
+    if (current !== 'garage') return;
+    const c = $('car-canvas'), r = c.getBoundingClientRect(), d = Math.min(2, window.devicePixelRatio || 1);
+    if (c.width !== Math.round(r.width * d)) { c.width = Math.round(r.width * d); c.height = Math.round(r.height * d); }
+    const x = c.getContext('2d'); x.setTransform(d, 0, 0, d, 0, 0); x.clearRect(0, 0, r.width, r.height);
+    const id = CARS[shown], m = Math.min(r.width / 3.7, r.height / 1.95);
+    x.globalAlpha = owned(id) ? 1 : 0.45;
+    CarArt.draw(x, CarArt.PLAYER_CARS[id], id, r.width / 2, r.height * 0.86, m, { yaw: Math.sin(t * 0.7) * 0.33, plate: save.plate, dpr: d });
+    x.globalAlpha = 1;
   }
 
-  function applyVisualFilter(filter) {
-    const stage = document.getElementById('stage');
-    stage.className = stage.className.replace(/filter-\S+/g, '').trim();
-    if (filter && filter !== 'none') stage.classList.add('filter-' + filter);
+  // ----- Journey and settings ------------------------------------------------------------------------
+  function renderJourney() {
+    const rows = [['Best score', save.bestScore.toLocaleString('en')], ['Longest drive', save.bestDistanceKm.toFixed(1) + ' km'], ['Best combo', '×' + save.bestCombo], ['Ocean reached', save.oceans ? `${save.oceans}×, fastest ${clock(save.bestOceanTime)}` : 'Not yet'], ['Total driven', save.lifetimeKm.toFixed(1) + ' km'], ['Zones visited', `${save.zonesEverVisited.length} of ${World.ZONES.length}`], ['Missions completed', save.stars]];
+    $('journey-stats').innerHTML = rows.map(([a, b]) => `<li><span>${a}</span><strong>${b}</strong></li>`).join('');
+    $('journey-awards').innerHTML = ACHIEVEMENTS.map(([id, label]) => `<li class="${save.achievements.includes(id) ? 'done' : ''}">${label}</li>`).join('');
+  }
+  function renderSettings() {
+    const s = save.settings;
+    $('set-music').value = s.muted ? 0 : s.music * 100; $('set-sfx').value = s.muted ? 0 : s.sfx * 100;
+    $('set-autogas').checked = s.autoGas;
+    const row = $('filter-row'); row.innerHTML = '';
+    FILTERS.forEach(([id, label]) => {
+      const b = document.createElement('button');
+      b.textContent = label; b.className = 'chip' + (s.filter === id ? ' selected' : '');
+      b.addEventListener('click', () => { s.filter = id; persist(); applyFilter(); fire('click'); [...row.children].forEach((o) => o.classList.toggle('selected', o === b)); });
+      row.append(b);
+    });
+  }
+  function applyFilter() { $('stage').className = save.settings.filter === 'none' ? '' : 'filter-' + save.settings.filter; }
+  function toggleMute() { save.settings.muted = !save.settings.muted; persist(); toast(save.settings.muted ? 'Sound off' : 'Sound on', ''); if (current === 'settings') renderSettings(); }
+
+  function showPause() { renderMissions($('pause-missions')); showScreen('pause'); }
+
+  const clock = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+  function showArrive(r) {
+    const best = save.bestOceanTime;
+    $('arrive-text').textContent = `You outran the sunset in ${clock(r.time)} with ${r.score.toLocaleString('en')} points.` + (best ? (r.time < best ? ' Your fastest yet.' : ` Your fastest is ${clock(best)}.`) : '');
+    showScreen('arrive');
   }
 
-  // ----- HUD ----------------------------------------------------------------
-  // Touch controls should only appear on devices that actually use touch as
-  // their primary input (phones/tablets) — desktop users have keyboard/mouse
-  // and gamepad, so overlaying big translucent touch zones on top of the
-  // driving view would just be visual clutter for them.
-  function isTouchPrimaryDevice() {
-    const hasTouch = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
-    const coarsePointer = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
-    return hasTouch && coarsePointer;
-  }
-
-  function showHud(show) {
-    document.getElementById('hud').classList.toggle('hidden', !show);
-    document.getElementById('touch-controls').classList.toggle('hidden', !show || !isTouchPrimaryDevice());
-  }
-
-  function updateHud(distanceKm, zoneName, sunHeight01, speedKmh, timeSeconds, lineProximity01) {
-    document.getElementById('hud-distance').textContent = distanceKm.toFixed(1);
-    document.getElementById('hud-speed').textContent = Math.round(speedKmh);
-    document.getElementById('hud-time').textContent = formatTime(timeSeconds);
-    document.getElementById('hud-zone').textContent = zoneName;
-    document.getElementById('hud-sun-fill').style.width = Math.round(sunHeight01 * 100) + '%';
-    document.getElementById('hud-line-fill').style.width = Math.round((lineProximity01 || 0) * 100) + '%';
-    document.getElementById('hud-line-meter').classList.toggle('locked', lineProximity01 >= 0.999);
-  }
-
-  // ----- Pre-run countdown -----------------------------------------------------
-  // Shows the goal reminder + personal bests while the 3-2-1-GO plays out.
-  function showCountdown() {
-    const bestEl = document.getElementById('countdown-best');
-    const parts = [];
-    if (save.bestDistanceKm > 0) parts.push('Best distance: ' + save.bestDistanceKm.toFixed(1) + ' km');
-    if (save.suspensionBest > 0) parts.push('Best time: ' + formatTime(save.suspensionBest));
-    bestEl.textContent = parts.join('  ·  ');
-    bestEl.style.display = parts.length ? '' : 'none';
-    document.getElementById('countdown-overlay').classList.remove('hidden');
-  }
-
-  function setCountdownText(txt) {
-    const el = document.getElementById('countdown-number');
-    if (el.textContent !== txt) {
-      el.textContent = txt;
-      // retrigger the pop animation on every number change
-      el.classList.remove('pop');
-      void el.offsetWidth;
-      el.classList.add('pop');
-    }
-  }
-
-  function hideCountdown() {
-    document.getElementById('countdown-overlay').classList.add('hidden');
-  }
-
-  // ----- Game over -----------------------------------------------------------
-  function showGameOver({ distanceKm, zonesVisited, streakSeconds, timeSeconds, isNewBest }) {
-    document.getElementById('go-distance').textContent = distanceKm.toFixed(1) + ' km';
-    document.getElementById('go-zones').textContent = zonesVisited;
-    document.getElementById('go-streak').textContent = Math.round(streakSeconds) + 's';
-    document.getElementById('go-time').textContent = formatTime(timeSeconds);
-    document.getElementById('go-newbest').textContent = isNewBest ? 'Yes! 🌟' : '—';
+  function showGameOver(r) {
+    const isBest = r.score > r.before.score;
+    $('over-reason').textContent = r.won ? 'You reached the ocean before dark.' : {
+      time: 'You ran out of daylight. Fill your boost with near misses and drifts, then use it to lift the sun.',
+      crash: r.n.crashes === 1 ? 'One crash cost you the most sunlight.' : `${r.n.crashes} crashes cost you the most sunlight.`, dirt: 'Leaving the road cost you the most sunlight.', slow: 'Slow driving cost you the most sunlight.',
+    }[r.why];
+    $('over-score').textContent = r.score.toLocaleString('en');
+    const gap = r.before.score - r.score;
+    $('over-best').textContent = isBest ? (r.before.score ? `New best! ${(r.score - r.before.score).toLocaleString('en')} more than before` : 'Your first score to beat') : `${gap.toLocaleString('en')} short of your best`;
+    $('over-best').classList.toggle('win', isBest);
+    const cells = [[r.km.toFixed(2) + ' km', 'Distance'], [clock(r.time), 'Time'], [r.n.near, 'Near misses'], ['×' + r.n.combo, 'Best combo']];
+    $('over-stats').innerHTML = cells.map(([a, b]) => `<li><strong>${a}</strong><span>${b}</span></li>`).join('');
+    const notes = [];
+    if (r.daily) notes.push(r.km > r.dailyBest ? (r.dailyBest ? 'New daily best. Your ghost has been updated.' : 'Your ghost is saved. Race it by driving again.') : `Daily best is still ${r.dailyBest.toFixed(1)} km`);
+    r.unlocked.forEach((c) => notes.push(`${CarArt.PLAYER_CARS[c].label} unlocked in the garage`));
+    $('over-note').textContent = notes.join(' · ');
+    renderMissions($('over-missions'), r.missions);
     showScreen('gameover');
   }
 
-  // ----- Portrait overlay ------------------------------------------------------
-  function checkOrientation() {
-    const overlay = document.getElementById('portrait-overlay');
-    const isPortrait = window.innerHeight > window.innerWidth;
-    overlay.classList.toggle('visible', isPortrait);
-    actionHandlers.orientationChanged && actionHandlers.orientationChanged(!isPortrait);
+  // ----- In-game display ---------------------------------------------------------------------------------
+  const cache = {};
+  function set(id, v) { if (cache[id] !== v) { cache[id] = v; $(id).textContent = v; } }
+  function showHud(show, touch) {
+    $('hud').hidden = !show; $('touch-controls').hidden = !show || !touch;
+    document.body.classList.toggle('touch', !!touch);
+    if (!show) { $('fork').classList.remove('on'); $('last').classList.remove('on'); tip(''); $('popups').innerHTML = ''; }
   }
-
-  function initOrientationWatch() {
-    checkOrientation();
-    window.addEventListener('resize', checkOrientation);
-    window.addEventListener('orientationchange', checkOrientation);
+  function hud(h) {
+    set('hud-score', Math.round(h.score).toLocaleString('en'));
+    set('hud-km', h.goal ? `${h.km.toFixed(1)} of ${Math.round(h.goal)} km` : h.km.toFixed(1) + ' km');
+    const trend = h.trend > 0.004 ? 'rising' : h.trend < -0.04 ? 'dropping' : '';
+    if (cache.trend !== trend) { cache.trend = trend; $('hud').dataset.sun = trend; }
+    $('last').classList.toggle('on', h.last > 0);
+    if (h.last > 0) { set('last-num', String(Math.ceil(h.last))); set('last-text', h.moon ? 'Boost to catch the moon' : 'Boost to catch the sun'); $('last-bar').style.transform = `scaleX(${(h.last / h.lastMax).toFixed(3)})`; }
+    set('hud-speed', String(Math.round(h.kmh)));
+    set('hud-combo', '×' + h.combo);
+    $('hud-combo-wrap').classList.toggle('on', h.combo > 1);
+    $('hud-combo-bar').style.transform = `scaleX(${Math.max(0, h.comboT).toFixed(3)})`;
+    ['hud-boost', 'touch-boost-fill'].forEach((id) => { $(id).style.transform = `scaleX(${h.boost.toFixed(3)})`; });
+    $('hud').classList.toggle('boosting', h.boosting);
+    $('fork').classList.toggle('on', !!h.choice);
+    if (h.choice) {
+      set('fork-left', World.shortName(h.choice.left)); set('fork-right', World.shortName(h.choice.right));
+      $('fork').dataset.side = h.x < 0 ? 'left' : 'right';
+    }
   }
+  function popup(a, b, bad) {
+    const box = $('popups');
+    while (box.children.length > 1) box.firstChild.remove();
+    const el = document.createElement('div');
+    el.className = 'popup' + (bad ? ' bad' : '');
+    const s = document.createElement('small'); s.textContent = b;
+    el.append(a, s); box.append(el);
+    setTimeout(() => el.remove(), 1100);
+  }
+  let bannerT, toastT;
+  function zoneBanner(a, b) { $('banner-title').textContent = a; $('banner-sub').textContent = b; const e = $('banner'); e.classList.remove('on'); void e.offsetWidth; e.classList.add('on'); clearTimeout(bannerT); bannerT = setTimeout(() => e.classList.remove('on'), 2600); }
+  function toast(a, b) { $('toast-title').textContent = a; $('toast-text').textContent = b; const e = $('toast'); e.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => e.classList.remove('on'), 2800); }
+  function tip(t) { if (cache.tip === t) return; cache.tip = t; $('tip').textContent = t; $('tip').classList.toggle('on', !!t); }
 
-  // ----- Init -----------------------------------------------------------------
+  // ----- Start-up --------------------------------------------------------------------------------------------
+  function orientation() {
+    const p = isTouch() && window.innerHeight > window.innerWidth;
+    $('portrait').hidden = !p;
+    if (p) fire('portrait');
+  }
   function init() {
-    load();
-    bindButtons();
-    renderMenu();
-    applyVisualFilter(save.settings.filter);
-    initOrientationWatch();
+    load(); applyFilter();
+    shown = Math.max(0, CARS.indexOf(save.settings.car));
+    document.querySelectorAll('[data-action]').forEach((b) => b.addEventListener('click', () => { fire('click'); ACTIONS[b.dataset.action](); }));
+    ['music', 'sfx'].forEach((k) => {
+      $('set-' + k).addEventListener('input', (e) => {
+        if (save.settings.muted) { save.settings.muted = false; save.settings[k === 'music' ? 'sfx' : 'music'] = 0; }
+        save.settings[k] = e.target.value / 100; persist(); fire('volumes');
+      });
+      $('set-' + k).addEventListener('change', () => fire('click'));
+    });
+    $('set-autogas').addEventListener('change', (e) => { save.settings.autoGas = e.target.checked; persist(); fire('click'); });
+    $('plate-input').addEventListener('input', (e) => { save.plate.text = e.target.value.toUpperCase().slice(0, 7); persist(); });
+    $('plate-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') e.target.blur(); });
+    if (!document.documentElement.requestFullscreen) document.querySelectorAll('[data-action="fullscreen"]').forEach((b) => { b.hidden = true; });
+    window.addEventListener('resize', orientation); orientation();
     showScreen('menu');
   }
 
-  return {
-    init, on, showScreen, hideAllScreens,
-    getSave, recordRunResult, persist,
-    showHud, updateHud, showGameOver,
-    showCountdown, setCountdownText, hideCountdown,
-    applyVisualFilter, checkOrientation,
-    renderMenu,
-  };
+  return { init, on, back, showScreen, showPause, showGameOver, showArrive, showHud, hud, popup, zoneBanner, toast, tip, tick, recordRun, checkMissions, persist, inGarage: () => current === 'garage', isTouch, toggleMute, menuMove, menuSide, confirm, dailySeed, dailyLabel, dailyGhost, getSave: () => save };
 })();

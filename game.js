@@ -1,858 +1,625 @@
 /* =========================================================================
    SUNSET CHASE — game.js
-   Core game loop, car physics, the "Sunset Chase" mechanic, progression
-   hooks, and rendering orchestration. Ties together World, Audio_, Controls
-   and UI into a single running game.
+   The driving model, traffic, the sun, scoring, missions, the daily ghost,
+   and the main loop that ties the other modules together.
 
-   Uses a fixed-timestep update with render interpolation for smooth
-   steering/camera motion regardless of display refresh rate.
+   The idea: your speed holds the sun up. Cruise and it sinks slowly, boost
+   and you catch up with it, slow down and it drops. Skilful driving fills
+   the boost. Reach the ocean before dark, then see how far the night goes.
    ========================================================================= */
 
 (function () {
+  const { clamp, lerp, rng, hash } = Util;
 
-  // ---------------------------------------------------------------------
-  // Canvas & stage sizing
-  // ---------------------------------------------------------------------
   const canvas = document.getElementById('game-canvas');
-  const ctx = canvas.getContext('2d');
-  const stage = document.getElementById('stage');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let W = 0, H = 0, quality = 1, dpr = 1;
 
-  function resizeCanvas() {
-    const rect = stage.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
+  function resize() {
+    W = window.innerWidth; H = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2) * quality;
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
-  window.addEventListener('resize', resizeCanvas);
+  window.addEventListener('resize', resize);
 
-  // ---------------------------------------------------------------------
-  // Car silhouette definitions (same physics for all; visual identity varies):
-  //   wedge   — roofline height/rake
-  //   tail    — taillight treatment: 'slats' (Testarossa full-width grille),
-  //             'quads' (Countach squared lamp pairs), 'band' (944 rounded
-  //             light bar), 'grid' (DeLorean rectangular clusters)
-  //   spoke   — wheel rim design: 'star' spokes, 'hole' (5-hole), 'dial' (phone-dial)
-  //   wing    — big rear wing (Countach)
-  //   bubble  — rounded glass hatch dome (944)
-  //   louvers — slatted rear-window cover (DeLorean)
-  //   exhaust — number of exhaust tips
-  // ---------------------------------------------------------------------
-  const CAR_STYLES = {
-    testarossa: { color: '#ff3ea5', accent: '#ffe27a', wedge: 0.25, tail: 'slats', spoke: 'star', exhaust: 4 },
-    countach:   { color: '#2de2e6', accent: '#ffffff', wedge: 0.4,  tail: 'quads', spoke: 'hole', exhaust: 4, wing: true },
-    '944':      { color: '#ffd166', accent: '#111111', wedge: 0.12, tail: 'band',  spoke: 'dial', exhaust: 1, bubble: true },
-    delorean:   { color: '#c9d6e3', accent: '#7b2ff7', wedge: 0.18, tail: 'grid',  spoke: 'star', exhaust: 2, louvers: true },
+  // ----- Tuning ---------------------------------------------------------------
+  const DT = 1 / 60;
+  const UNITS = 6200;          // world units per second at speed 1
+  const KMH = 230;             // shown at speed 1
+  const START_D = World.SEG * 14;
+  const CAR_LEN = 820;         // world units
+  const HALF = 0.155;          // player's half-width, in road half-widths
+  const NEAR = 0.2;            // clearance that still counts as a near miss
+  // How fast the sun moves, per second, at different speeds
+  const SUN = {
+    start: 0.8,
+    sink: 0.016, sinkPerStage: 0.0035, sinkMax: 0.045, // at cruising speed
+    slow: 0.075,                                       // when crawling
+    rise: 0.05,                                        // at full boost
+    lastLight: 8, saved: 0.06,                         // seconds to recover, and how high counts as recovered
   };
+  // How much boost each bit of skill earns (the bar holds 1)
+  const EARN = { near: 0.08, razor: 0.13, corner: 0.1, drift: 0.2, pass: 0.012, checkpoint: 0.4 };
+  const SIGNAL = 2, MOVE = 1.5; // seconds a car indicates, then takes to change lane
+  const RESTLESS = { truck: 0, van: 0.5, sedan: 1, coupe: 1.3, taxi: 2.6 }; // how often each type changes lane
+  const LANE_X = [-0.667, 0, 0.667];
 
-  const SUN_STYLE_UNLOCKS = [
-    { km: 0, style: 'classic' },
-    { km: 15, style: 'pastel' },
-    { km: 40, style: 'purple' },
-    { km: 80, style: 'vaporwave' },
-  ];
+  const SUN_UNLOCKS = [[0, 'classic'], [15, 'pastel'], [40, 'purple'], [80, 'vaporwave']];
+  const sunStyle = (km) => SUN_UNLOCKS.reduce((s, u) => (km >= u[0] ? u[1] : s), 'classic');
 
-  // --- "Perfect line" tuning: stay this close to dead-center, at a decent
-  // clip, and the sunset freezes completely. Wander off, slow down, or make
-  // a mistake and it resumes sinking right away.
-  const LINE_TOLERANCE = 0.14;
-  const LINE_MIN_SPEED = 0.32;
+  // ----- State ------------------------------------------------------------------
+  let state = 'menu'; // menu | drive | pause | arrive | ending | over
+  let mode = 'free';  // free | daily
+  let runSeed = 1;
+  let R = null;       // everything about the current run
+  let traffic = [], puffs = [];
+  let trafficRng = Math.random, nextSpawn = 0;
+  let camX = 0, depth = 0.84, shake = 0, clock = 0, flash = 0;
+  let prev = { d: 0, x: 0, camX: 0 };
 
-  function unlockedSunStyle(lifetimeKm) {
-    let style = 'classic';
-    SUN_STYLE_UNLOCKS.forEach((u) => { if (lifetimeKm >= u.km) style = u.style; });
-    return style;
+  function newRun(seed) {
+    runSeed = seed >>> 0;
+    World.reset(runSeed);
+    trafficRng = rng(hash(runSeed, 1234));
+    traffic = []; puffs = []; nextSpawn = START_D + 15000;
+    const save = UI.getSave();
+    R = {
+      car: save.settings.car, stats: CarArt.PLAYER_CARS[save.settings.car].stats,
+      d: START_D, x: 0, v: 0.35, lat: 0, yaw: 0, drift: 0, driftTime: 0, boost: 0.35, boosting: false, wheel: 0, dirt: false,
+      sun: SUN.start, flow: 0, time: 0, score: 0, combo: 1, comboT: 0, safe: 0, endT: 0, corner: 0, cornerClean: true,
+      lost: { crash: 0, dirt: 0, slow: 0 }, hurt: 0, trend: 0, last: 0, lastMax: 0, lastN: 0, arriveT: 0, won: false, night: 0, oceanTime: 0,
+      n: { near: 0, pass: 0, drift: 0, corner: 0, combo: 1, boost: 0, stage: 0, clean: 0, cleanRun: 0, score: 0, crashes: 0 },
+      trace: [], sides: [], traceT: 0, tip: 0, tipT: 0, steered: 0,
+    };
+    camX = 0; depth = 0.84; shake = 0; flash = 0;
+    prev = { d: R.d, x: R.x, camX };
   }
 
-  // ---------------------------------------------------------------------
-  // Game state
-  // ---------------------------------------------------------------------
-  const STATE = { MENU: 'menu', COUNTDOWN: 'countdown', PLAYING: 'playing', PAUSED: 'paused', GAMEOVER: 'gameover' };
-  let state = STATE.MENU;
-  let countdownT = 0; // seconds left in the 3-2-1-GO sequence (GO shows below 0)
+  function start(newMode) {
+    mode = newMode || mode;
+    Audio_.init(); applyVolumes();
+    newRun(mode === 'daily' ? UI.dailySeed() : (Math.random() * 4294967296) >>> 0);
+    state = 'drive';
+    Controls.clear(); Controls.setDriving(true);
+    Audio_.setMode('drive'); Audio_.setZone(World.zone);
+    UI.showScreen(null); UI.showHud(true, usesTouch());
+    UI.zoneBanner(mode === 'daily' ? 'DAILY ROAD' : 'PALM BEACH', mode === 'daily' ? UI.dailyLabel() : 'Reach the ocean before dark');
+  }
+  const usesTouch = () => UI.isTouch() || Controls.device === 'touch';
+  const autoGas = () => UI.getSave().settings.autoGas;
+  function applyVolumes() { const s = UI.getSave().settings; Audio_.setVolumes(s.muted ? 0 : s.music, s.muted ? 0 : s.sfx); }
 
-  const car = {
-    x: 0,          // lateral position, -1 (left edge) .. 1 (right edge) of road half-width
-    lateralVel: 0, // momentum-based lateral velocity (units of road-half-width per second)
-    speed: 0,      // 0..1 normalized speed
-    distance: 0,   // world-unit distance traveled
-    heading: 0,    // visual lean for rendering
-    wheelAngle: 0, // visual front-wheel steering angle
-    shake: 0,      // off-road rumble jitter magnitude
-  };
-
-  const sunset = {
-    height01: 0.78,  // 1 = high noon-ish glow, 0 = fully set (game over)
-    flow: 0,         // seconds of continuous smooth driving
-    flowBest: 0,
-    suspensionTime: 0, // seconds survived this run without the sun fully setting
-  };
-
-  let smoothnessScore = 1; // rolling estimate 0..1 of how "clean" driving currently is
-  let lastSteer = 0;
-  let lineProximity = 0; // 0..1 closeness to the perfect driving line, drives the HUD meter
-  let neonTrail = []; // trail particle history {x, y, life}
-  let wheelSpin = 0; // accumulated wheel rotation angle for spinning-wheel rendering
-
-  // Interpolation buffers for smooth rendering between fixed steps
-  let prevCarX = 0, curCarX = 0;
-  let prevDistance = 0, curDistance = 0;
-
-  const FIXED_DT = 1 / 60;
-  let accumulator = 0;
-  let lastFrameTime = 0;
-
-  // ---------------------------------------------------------------------
-  // Run lifecycle
-  // ---------------------------------------------------------------------
-  function startRun() {
-    const save = UI.getSave();
-    Audio_.init();
-    Audio_.resume();
-    Audio_.setEnabled(save.settings.soundOn);
-
-    World.reset(Date.now(), 0.5); // fixed, moderate road curvature
-
-    car.x = 0; car.speed = 0; car.distance = 0; car.heading = 0; car.lateralVel = 0; car.wheelAngle = 0; car.shake = 0;
-    sunset.height01 = 0.78; sunset.flow = 0; sunset.flowBest = 0; sunset.suspensionTime = 0;
-    smoothnessScore = 1; lastSteer = 0; neonTrail = []; wheelSpin = 0; lineProximity = 0;
-    prevCarX = curCarX = 0; prevDistance = curDistance = 0;
-
-    // Run opens with a 3-2-1-GO countdown that restates the goal and shows
-    // personal bests; physics stays frozen until "GO".
-    state = STATE.COUNTDOWN;
-    countdownT = 3.0;
-    UI.setCountdownText('3');
-    UI.showCountdown();
-    UI.showHud(true);
-    UI.applyVisualFilter(save.settings.filter);
-    resizeCanvas();
-    accumulator = 0;
-    lastFrameTime = performance.now();
+  function pause() {
+    if (state !== 'drive') return;
+    state = 'pause'; Controls.setDriving(false); Audio_.setMode('pause');
+    UI.showPause(R);
+  }
+  function resume() {
+    if (state !== 'pause') return;
+    state = 'drive'; Controls.clear(); Controls.setDriving(true); Audio_.setMode('drive'); UI.showScreen(null);
+  }
+  function toMenu() {
+    if (state === 'pause' || state === 'arrive') finish(true); // a run you leave still counts
+    state = 'menu'; Controls.setDriving(false); Audio_.setMode('menu');
+    UI.showHud(false); newRun((Math.random() * 1e9) >>> 0); R.v = 0.5;
+    UI.showScreen('menu');
   }
 
-  function endRun() {
-    state = STATE.GAMEOVER;
-    UI.showHud(false);
-    const distanceKm = car.distance / 100000;
-    const save = UI.getSave();
-    const isNewBest = distanceKm > save.bestDistanceKm;
-    UI.recordRunResult({
-      distanceKm,
-      suspensionSeconds: sunset.suspensionTime,
-      streakSeconds: sunset.flowBest,
-      zonesVisited: zonesVisitedThisRun(),
+  // ----- Rewards and penalties ------------------------------------------------------
+  const gain = (boost) => { R.boost = Math.min(1, R.boost + boost); };
+  function bumpCombo() {
+    const before = R.combo;
+    R.combo = Math.min(8, R.combo + 1); R.comboT = 5; R.n.combo = Math.max(R.n.combo, R.combo);
+    if (R.combo > before) Audio_.fx('combo', R.combo);
+  }
+  function award(label, points, boost) {
+    const p = Math.round(points * R.combo);
+    R.score += p; gain(boost);
+    UI.popup(label, '+' + p);
+  }
+  function crash(hard) {
+    R.combo = 1; R.comboT = 0; R.flow = 0; R.n.cleanRun = 0; R.cornerClean = false; R.boosting = false; R.drift = 0;
+    R.n.crashes++; R.safe = 1.3; R.hurt = 3.5; shake = hard ? 1 : 0.5;
+    flash = hard ? 0.5 : 0.2;
+    Audio_.fx('crash'); Controls.vibrate(hard ? [60, 30, 90] : 40);
+    UI.popup(hard ? 'CRASH' : 'SCRAPE', 'combo lost', true);
+    for (let i = 0; i < 16; i++) puffs.push({ x: (Math.random() - 0.5) * 1.6, y: 0.3 + Math.random() * 0.5, vx: (Math.random() - 0.5) * 5, vy: 1 + Math.random() * 3, t: 0, life: 0.4 + Math.random() * 0.3, r: 0.05, spark: true });
+  }
+
+  // ----- Traffic ------------------------------------------------------------------------
+  const PAINTS = { sedan: ['#5a6bd8', '#a34ad1', '#3aa6a0', '#d8d3e6', '#c93f5e'], coupe: ['#e8764a', '#e0487e', '#4a86e0', '#8fd06a'], taxi: ['#f2b632'], van: ['#3fae94', '#d08a4a', '#8a7ae0'], truck: ['#d9d2e6', '#e8c9a8'] };
+  const hardness = () => Math.min(1, R.d / (World.STAGE * World.SEG) / 6);
+
+  function spawnTraffic() {
+    const ahead = R.d + (World.DRAW - 12) * World.SEG;
+    while (nextSpawn < ahead) {
+      const r = trafficRng;
+      const d = nextSpawn;
+      nextSpawn += lerp(7600, 3100, hardness()) * (0.6 + r() * 0.8);
+      const type = Util.weighted([['sedan', 0.38], ['coupe', 0.26], ['taxi', 0.1], ['van', 0.14], ['truck', 0.12]], r());
+      let lane = Math.floor(r() * 3);
+      const paint = PAINTS[type][Math.floor(r() * PAINTS[type].length)], v = (type === 'truck' ? 0.42 : 0.47) + r() * 0.1, roll = r();
+      // Never block all three lanes so close together that you can't weave through
+      const busy = new Set(traffic.filter((t) => Math.abs(t.d - d) < 3600).map((t) => t.lane));
+      if (busy.size >= 2 && !busy.has(lane)) { lane = [...busy][roll < 0.5 ? 0 : 1]; if (roll < 0.45) nextSpawn += 2600; } // then leave room for the open lane to move
+      if (traffic.some((t) => t.lane === lane && Math.abs(t.d - d) < 1500)) continue;
+      const fork = World.forkDist();
+      traffic.push({ d, x: LANE_X[lane], lane, from: lane, lean: 0, v, cruise: v, type, paint, half: type === 'truck' ? 0.185 : 0.15, branch: d > fork ? (roll < 0.5 ? -1 : 1) : 0, gap: 9, done: false, sig: 0, sigT: 0, wait: (2 + roll * 7) / (RESTLESS[type] || 1), brake: false });
+    }
+  }
+
+  // Seconds until you could reach a car, even at full boost
+  const reachIn = (t) => (t.d - R.d - CAR_LEN) / ((1.36 * R.stats.top - t.v) * UNITS);
+  // May this car move to lane nl? Only if it will have finished before you get
+  // there, nobody is in the way, and a lane stays open.
+  function laneFree(t, nl, fork) {
+    if (nl < 0 || nl > 2 || Math.abs(t.d - fork) < 14000) return false;
+    const elsewhere = t.branch && t.branch !== World.side && t.d < fork;
+    if (!elsewhere && t.d > R.d - 3000 && reachIn(t) < SIGNAL + MOVE + 0.5) return false;
+    const used = new Set([nl]);
+    for (const o of traffic) {
+      if (o === t || o.branch !== t.branch) continue;
+      const gap = Math.abs(o.d - t.d);
+      if (gap < 2600 && (o.lane === nl || o.from === nl)) return false;
+      if (gap < 3600) used.add(o.lane);
+    }
+    return used.size < 3;
+  }
+
+  function updateTraffic(dt) {
+    spawnTraffic();
+    const fork = World.forkDist();
+    for (const t of traffic) {
+      const before = t.d;
+      const other = t.branch && t.branch !== World.side && t.d > fork - World.STAGE * World.SEG && t.d < fork; // took the other road
+      t.brake = false;
+      let want = t.cruise, held = false;
+      for (const o of traffic) if (o !== t && Math.abs(o.x - t.x) < 0.3 && o.d > t.d && o.d - t.d < 1700 && o.branch === t.branch) { want = Math.min(want, o.v * 0.97); held = true; if (t.v > want + 0.01) t.brake = true; }
+      // Don't pull level with cars in both other lanes: that would close the road
+      const beside = new Set(); let pace = 9;
+      for (const o of traffic) if (o !== t && o.lane !== t.lane && o.branch === t.branch && o.d > t.d && o.d - t.d < 3200) { beside.add(o.lane); pace = Math.min(pace, o.v); }
+      if (beside.size > 1) want = Math.min(want, pace * 0.95);
+      t.v += (want - t.v) * Math.min(1, dt * 1.6);
+      t.d += t.v * UNITS * dt;
+      if (before < fork && t.d >= fork) t.branch = t.x < -0.1 ? -1 : t.x > 0.1 ? 1 : (t.wait * 100) % 2 < 1 ? -1 : 1;
+
+      // Lane changes: indicate, then ease across. Cars stuck behind a slower one
+      // look for a way round sooner; trucks stay put.
+      if (t.sig) {
+        t.sigT += dt;
+        const u = (t.sigT - SIGNAL) / MOVE, x0 = t.x;
+        if (u > 0) t.x = lerp(LANE_X[t.from], LANE_X[t.lane], Util.smooth(u));
+        t.lean = (t.x - x0) / dt;
+        if (u >= 1) { t.sig = 0; t.from = t.lane; t.lean = 0; t.wait = (5 + trafficRng() * 8) / RESTLESS[t.type]; }
+      } else if (RESTLESS[t.type] && (World.stage > 0 || hardness() > 0.06) && (t.wait -= dt * (held ? 3 : 1)) <= 0) {
+        t.wait = 1.2 + trafficRng() * 2;
+        const nl = t.lane + (t.lane === 0 ? 1 : t.lane === 2 ? -1 : trafficRng() < 0.5 ? -1 : 1);
+        if (laneFree(t, nl, fork)) { t.sig = Math.sign(nl - t.lane); t.sigT = 0; t.lane = nl; }
+      }
+      if (other || state !== 'drive') continue;
+
+      // Contact and near misses
+      const dd = t.d - R.d, dx = t.x - R.x, reach = t.half + HALF;
+      const len = t.type === 'truck' ? 1200 : 850;
+      if (dd < CAR_LEN && dd > -len) {
+        const gap = Math.abs(dx) - reach;
+        t.gap = Math.min(t.gap, gap);
+        if (gap < 0 && R.safe <= 0) {
+          t.done = true;
+          const behind = dd > CAR_LEN * 0.45 && R.v > t.v;
+          crash(behind);
+          if (behind) { R.v = t.v * 0.7; t.v = Math.min(0.8, t.v + 0.22); R.lat += -Math.sign(dx || 1) * 0.5; } else { R.v *= 0.72; R.lat = -Math.sign(dx || 1) * 1.1; }
+        }
+      }
+      if (!t.done && dd < -len * 0.5) {
+        t.done = true;
+        R.n.pass++; R.score += 25 * R.combo; gain(EARN.pass);
+        if (t.gap < NEAR && R.v > 0.6) {
+          R.n.near++; bumpCombo();
+          const razor = t.gap < 0.07, bonus = World.weather.fog > 0.5 ? 2 : 1; // passing blind pays double
+          award((bonus > 1 ? 'FOG ' : '') + (razor ? 'RAZOR CLOSE' : 'NEAR MISS'), (razor ? 220 : 120) * bonus, (razor ? EARN.razor : EARN.near) * bonus);
+          Audio_.fx('near', clamp(dx * 2, -0.9, 0.9)); Controls.vibrate(18);
+        }
+      }
+    }
+    traffic = traffic.filter((t) => t.d > R.d - 3000 && t.d < R.d + 60000);
+  }
+
+  // ----- Driving -----------------------------------------------------------------------------
+  function drive(dt, input) {
+    const s = R.stats, g = World.at(R.d), sky = World.weather;
+    const hold = 1 - 0.36 * sky.wet; // tyres answer more slowly on a wet road
+    const pull = g.curve * R.v * 0.66 * (g.fork ? 0.3 : 1); // corners push you wide
+
+    // Boost
+    const could = R.boost > (R.boosting ? 0 : 0.08) && R.v > 0.3 && !R.dirt;
+    if (input.boost && could) {
+      if (!R.boosting) { Audio_.fx('boost'); Controls.vibrate(25); }
+      R.boosting = true; R.boost = Math.max(0, R.boost - (dt * 0.3) / s.boost); R.n.boost += dt;
+    } else R.boosting = false;
+
+    // Speed
+    const top = s.top * (R.boosting ? 1.36 : 1);
+    if (input.gas || R.boosting) R.v += (R.boosting ? 1 : 0.5) * s.accel * (1 - Math.pow(R.v / top, 2)) * dt;
+    else R.v -= (0.12 + R.v * 0.12) * dt;
+    if (input.brake && !R.drift) R.v -= 0.85 * input.brake * dt;
+
+    // Drift: brake while turning, then hold the turn
+    if (!R.drift && input.brake > 0.4 && Math.abs(input.steer) > 0.4 && R.v > 0.5 && !R.dirt) { R.drift = Math.sign(input.steer); R.driftTime = 0; }
+    if (R.drift && (input.steer * R.drift < 0.25 || R.v < 0.42 || R.dirt)) R.drift = 0;
+    let force;
+    if (R.drift) {
+      R.driftTime += dt; R.n.drift += dt; R.v -= (0.07 - 0.045 * sky.wet) * dt; // wet roads let you slide for longer
+      force = input.steer * (3 + Math.abs(pull) * 0.9);
+      const good = Math.abs(g.curve) > 1.4 && Math.sign(g.curve) === R.drift ? 1 : 0.35;
+      gain(EARN.drift * good * dt); R.score += 90 * good * R.combo * dt;
+      if (R.driftTime > 1.1) { R.driftTime -= 1.1; if (good === 1) { bumpCombo(); award('DRIFT', 100, 0); } }
+    } else force = input.steer * 9 * s.grip * Math.min(1, R.v * 2.4);
+    R.lat += (force * hold - pull * (1 - 0.15 * sky.wet) - R.lat * 8 * hold + sky.gust * 0.95) * dt;
+    R.x += R.lat * dt;
+
+    // The dirt slows you and costs sunlight, but it's not the end
+    R.dirt = Math.abs(R.x) > 1.04;
+    const wall = g.tunnel || g.bridge ? 1.12 : 2.1;
+    if (Math.abs(R.x) > wall) {
+      R.x = Math.sign(R.x) * wall;
+      if ((g.tunnel || g.bridge) && R.safe <= 0) { crash(false); R.lat = -Math.sign(R.x) * 1.3; } else R.lat *= 0.3;
+    }
+    if (R.dirt) { R.v -= Math.max(0, R.v - 0.4) * 1.1 * dt; R.lat += (Math.random() - 0.5) * 0.12; shake = Math.max(shake, 0.16 * R.v); R.cornerClean = false; }
+    R.v = clamp(R.v, 0, 1.5);
+
+    const yaw = R.lat * 0.1 + input.steer * 0.05 + R.drift * 0.2 + g.curve * 0.006;
+    R.yaw += (yaw - R.yaw) * Math.min(1, dt * 9);
+    const before = R.d;
+    R.d += R.v * UNITS * dt; R.wheel += R.v * dt * 24;
+
+    // Clean corners
+    if (g.corner !== R.corner) {
+      if (R.corner && R.cornerClean && R.v > 0.78) { R.n.corner++; bumpCombo(); award('CLEAN CORNER', 150, EARN.corner); Audio_.fx('good'); }
+      R.corner = g.corner; R.cornerClean = true;
+    }
+    if (R.v < 0.7) R.cornerClean = false;
+
+    // Checkpoint and route choice
+    if (before < World.forkDist() && R.d >= World.forkDist()) {
+      const lean = Math.abs(R.x) > 0.02 ? R.x : (input.steer || (Math.random() - 0.5));
+      const zone = World.commit(lean);
+      R.sides.push(World.side); R.n.stage++;
+      Audio_.fx('checkpoint'); Controls.vibrate([20, 40, 20]);
+      if (World.stage === World.GOAL && !R.won) {
+        R.won = true; R.oceanTime = R.time; R.arriveT = 3; R.last = 0; R.sun = Math.max(R.sun, 0.35);
+        award('YOU MADE IT', 10000, 1); UI.zoneBanner('THE OCEAN', 'You beat the sunset');
+      } else {
+        award('CHECKPOINT', 1000, EARN.checkpoint);
+        UI.zoneBanner(World.shortName(zone), R.won ? 'Night stage ' + (World.stage - World.GOAL + 1) : `Stage ${World.stage + 1} of ${World.GOAL}`);
+      }
+      Audio_.setZone(R.won ? 'Nightfall Zone' : zone);
+    }
+  }
+
+  // ----- The sun: your speed holds it up ------------------------------------------------
+  function daylight(dt) {
+    const u = R.v / R.stats.top; // 1 is this car's cruising speed
+    const sink = Math.min(SUN.sinkMax, SUN.sink + SUN.sinkPerStage * World.stage);
+    let rate = u > 1.02 ? lerp(-sink, SUN.rise, clamp((u - 1.02) / 0.2, 0, 1)) : -lerp(SUN.slow, sink, Util.smooth((u - 0.3) / 0.55));
+    if (R.time < 4) rate = Math.max(rate, -sink); // pulling away from the start is free
+    if (rate < -sink) R.lost[R.dirt ? 'dirt' : R.hurt > 0 ? 'crash' : 'slow'] += (-sink - rate) * dt;
+    R.sun = clamp(R.sun + rate * dt, 0, 1);
+    R.trend += (rate - R.trend) * Math.min(1, dt * 5);
+    R.hurt = Math.max(0, R.hurt - dt);
+
+    // Last light: a few seconds to boost the sun back above the horizon
+    if (R.last > 0) {
+      const before = Math.ceil(R.last);
+      R.last -= dt;
+      if (R.sun >= SUN.saved) { R.last = 0; R.sun = 0.12; award('LIGHT SAVED', 1500, 0); Audio_.fx('checkpoint'); } else if (R.last <= 0) return true;
+      else if (Math.ceil(R.last) < before) Audio_.fx('tick');
+    } else if (R.sun <= 0) {
+      R.lastN++;
+      R.last = R.lastMax = Math.max(3.5, SUN.lastLight - (R.lastN - 1) * 1.5); // less time with every rescue
+      if (R.lastN === 1) R.boost = Math.max(R.boost, 0.45);
+      Audio_.fx('last'); Controls.vibrate([40, 60, 40]);
+    }
+    return false;
+  }
+
+  const WEATHER_NOTES = { storm: ['Thunderstorm ahead', 'Slippery road, longer drifts'], rain: ['Rain ahead', 'The road is getting slippery'], dust: ['Dust storm ahead', 'Follow the tail lights, mind the gusts'], fog: ['Fog ahead', 'Near misses pay double'] };
+  function weatherEvents() {
+    World.drain().forEach((e) => {
+      if (e.name === 'lightning') Audio_.fx('thunder', e);
+      else if (state !== 'drive') return;
+      else if (e.name === 'cleared') { R.sun = Math.min(1, R.sun + 0.1); gain(0.3); UI.toast('The storm has passed', 'Clear skies lift the sun'); Audio_.fx('good'); } else UI.toast(...WEATHER_NOTES[e.name]);
     });
-    UI.showGameOver({ distanceKm, zonesVisited: zonesVisitedThisRun().length, streakSeconds: sunset.flowBest, timeSeconds: sunset.suspensionTime, isNewBest });
   }
 
-  let lastZoneSet = new Set();
-  function zonesVisitedThisRun() { return [...lastZoneSet]; }
-
-  function pauseRun() {
-    if (state !== STATE.PLAYING) return;
-    state = STATE.PAUSED;
-    UI.showScreen('pause');
+  // After the finish: roll slowly along the coast while the player decides
+  function arrive() {
+    state = 'arrive'; Controls.setDriving(false); Audio_.setMode('menu');
+    traffic = []; R.boosting = false; R.drift = 0; R.lat = 0;
+    UI.showHud(false); UI.showArrive({ time: R.oceanTime, score: Math.round(R.score) });
   }
-  function resumeRun() {
-    if (state !== STATE.PAUSED) return;
-    state = STATE.PLAYING;
-    UI.showScreen(null);
-    lastFrameTime = performance.now();
+  function intoTheNight() {
+    if (state !== 'arrive') return;
+    state = 'drive'; R.v = 0.6; R.sun = SUN.start; R.lastN = 0; R.safe = 2; nextSpawn = R.d + 15000;
+    Controls.clear(); Controls.setDriving(true); Audio_.setMode('drive');
+    UI.showScreen(null); UI.showHud(true, usesTouch());
+    UI.zoneBanner('INTO THE NIGHT', 'Now keep the moon up');
   }
-  function quitToMenu() {
-    state = STATE.MENU;
-    UI.hideCountdown();
-    UI.showHud(false);
+  function coast(dt) {
+    R.v += ((World.forkDist() - R.d > 30000 ? 0.16 : 0) - R.v) * Math.min(1, dt * 0.8);
+    R.x += (0 - R.x) * Math.min(1, dt); R.yaw += (World.at(R.d).curve * 0.004 - R.yaw) * Math.min(1, dt * 3);
+    R.d += R.v * UNITS * dt; R.wheel += R.v * dt * 24;
   }
 
-  // ---------------------------------------------------------------------
-  // Fixed-timestep physics update
-  // ---------------------------------------------------------------------
-  function update(dt) {
-    Controls.update(dt);
-    const input = Controls.state;
+  function step(dt) {
+    clock += dt;
+    prev = { d: R.d, x: R.x, camX };
+    const live = state === 'drive';
+    Controls.update(dt, autoGas());
+    const input = live ? Controls.state : { steer: 0, gas: 0, brake: 0, boost: false };
 
-    prevCarX = curCarX;
-    prevDistance = curDistance;
+    if (state === 'menu') attract(dt);
+    else if (state === 'arrive') coast(dt);
+    else if (state === 'over') R.v = 0;
+    else drive(dt, input);
+    if (state !== 'menu' && state !== 'arrive') updateTraffic(dt);
 
-    // --- Steering & lateral physics (momentum + grip, not an instant teleport) ---
-    // Road curvature applies a centrifugal-style pull whose strength depends on how
-    // fast the car is actually consuming road segments (i.e. real speed), so the
-    // pull matches how quickly the curve visually sweeps past on screen.
-    const curveHere = World.getRoadCurvatureAt(car.distance);
-    const speedUnitsPerSec = car.speed * 6000;
-    const segmentsPerSec = speedUnitsPerSec / World.SEGMENT_LENGTH;
-    const curveForce = curveHere * segmentsPerSec * 0.012;
+    camX += (R.x - camX) * Math.min(1, dt * 6.5);
+    const wide = calm ? 0.3 : 1;
+    depth += (0.86 - (0.1 * Math.min(1, R.v) + (R.boosting ? 0.15 : 0)) * wide - depth) * Math.min(1, dt * 3);
+    shake = Math.max(0, shake - dt * 2.4); flash = Math.max(0, flash - dt * 1.5); R.safe = Math.max(0, R.safe - dt);
+    World.update(dt, R.d, R.v * UNITS);
+    weatherEvents();
+    R.night += ((R.won && state !== 'over' && R.arriveT <= 0 ? (state === 'arrive' ? 0.25 : 1) : R.night) - R.night) * Math.min(1, dt * 0.5);
+    smoke(dt);
+    if (state === 'menu') return;
 
-    // Steering is a force, not a direct position set — low-speed steering is sluggish
-    // (like a real car barely turning while stationary), and grip settles the slide.
-    const steerForce = input.steer * (1.0 + car.speed * 2.6);
-    const grip = 5.5; // higher = tires "bite" and settle sliding faster
-
-    car.lateralVel += (steerForce - curveForce) * dt;
-    car.lateralVel *= Math.max(0, 1 - grip * dt);
-    car.x += car.lateralVel * dt;
-
-    const offRoad = Math.abs(car.x) > 1;
-    if (offRoad) {
-      // Rough shoulder: car shudders and scrubs off speed & control, but doesn't "crash"
-      car.lateralVel += (Math.random() - 0.5) * 1.2 * dt * 60;
-      car.shake = Math.min(1, car.shake + dt * 4);
-    } else {
-      car.shake = Math.max(0, car.shake - dt * 3);
+    if (live) {
+      R.time += dt;
+      R.score += R.v * 60 * R.combo * dt;
+      if (R.comboT > 0 && (R.comboT -= dt) <= 0) R.combo = 1;
+      R.flow += ((R.combo - 1) / 5 - R.flow) * Math.min(1, dt * 1.5); R.flow = clamp(R.flow, 0, 1);
+      R.n.cleanRun += (R.v * UNITS * dt) / World.KM; R.n.clean = Math.max(R.n.clean, R.n.cleanRun); R.n.score = R.score;
+      R.traceT += dt;
+      if (R.traceT >= 0.2) { R.traceT -= 0.2; R.trace.push(Math.round(R.d), Math.round(R.x * 100) / 100); }
+      UI.checkMissions(R.n, (m) => { UI.toast('Mission complete', m); Audio_.fx('mission'); });
+      tips(dt, input);
+      if (R.arriveT > 0) { R.safe = 1; if ((R.arriveT -= dt) <= 0) arrive(); } else if (daylight(dt)) {
+        R.sun = 0; R.last = 0; state = 'ending'; R.endT = 0; Controls.setDriving(false); Audio_.fx('over'); Audio_.setMode('pause');
+        UI.zoneBanner(R.won ? 'THE MOON HAS SET' : 'THE SUN HAS SET', '');
+      }
+    } else if (state === 'ending') {
+      R.v = Math.max(0, R.v - dt * 0.35);
+      if ((R.endT += dt) > 2.1) finish(false);
     }
-    car.x = Math.max(-1.8, Math.min(1.8, car.x));
-
-    // --- Speed physics: acceleration force vs. rolling/air drag & braking ---
-    const accel = input.accel;
-    const brake = input.brake;
-    const rollingDrag = 0.1 + car.speed * 0.18; // more drag the faster you go (air resistance)
-    car.speed += accel * 0.5 * dt;
-    car.speed -= rollingDrag * dt;
-    if (brake > 0) car.speed -= brake * 1.1 * dt;
-    if (offRoad) car.speed -= dt * 0.45; // rough terrain scrubs speed hard
-    car.speed = Math.max(0, Math.min(1, car.speed));
-
-    car.distance += car.speed * dt * 6000; // world units/sec at full speed
-    // Visual lean/heading follows lateral velocity (banking into the turn) rather than raw input
-    const targetHeading = Math.max(-1, Math.min(1, car.lateralVel * 0.6 + input.steer * 0.25));
-    car.heading += (targetHeading - car.heading) * Math.min(1, dt * 6);
-    car.wheelAngle += (input.steer - car.wheelAngle) * Math.min(1, dt * 10);
-    wheelSpin += car.speed * dt * 30;
-
-    curCarX = car.x;
-    curDistance = car.distance;
-
-    // --- Smoothness / mistake evaluation ---
-    const steerJerk = Math.abs(input.steer - lastSteer);
-    lastSteer = input.steer;
-    const harshBrake = brake > 0.6 && car.speed > 0.3;
-    const isMistake = offRoad || harshBrake || steerJerk > 0.5;
-
-    // Smoothness score eases toward 1 (clean) or drops on mistakes
-    if (isMistake) smoothnessScore = Math.max(0, smoothnessScore - dt * 1.4);
-    else smoothnessScore = Math.min(1, smoothnessScore + dt * 0.35);
-
-    // --- Sunset Chase mechanic: a "perfect driving line" freezes the sunset ---
-    // Staying close to dead-center at a reasonable speed holds the sun in
-    // place entirely; drifting off-line, slowing down, or a mistake lets it
-    // resume sinking immediately — no matter how fast you're otherwise going.
-    const onPerfectLine = !isMistake && Math.abs(car.x) < LINE_TOLERANCE && car.speed > LINE_MIN_SPEED;
-    // How close the car currently is to the perfect line, 0 (way off) .. 1 (dead center
-    // & on-speed) — drives the HUD line-meter regardless of whether it's fully "locked".
-    lineProximity = onPerfectLine
-      ? 1
-      : Math.max(0, 1 - Math.abs(car.x) / (LINE_TOLERANCE * 2.5)) * Math.min(1, car.speed / LINE_MIN_SPEED);
-
-    let descentRate;
-    if (onPerfectLine) {
-      descentRate = 0; // dead-center & moving well: sunset holds completely still
-    } else {
-      descentRate = 0.004; // baseline slow descent so runs are finite but relaxed
-      if (isMistake) descentRate += (offRoad ? 0.05 : 0.028);
-      descentRate = Math.max(0.0015, descentRate);
-    }
-    sunset.height01 -= descentRate * dt * 30;
-
-    // Flow streaks: sustained perfect-line driving raises the sun slightly & blooms audio/visuals
-    if (onPerfectLine) {
-      sunset.flow += dt;
-      sunset.height01 = Math.min(1, sunset.height01 + dt * 0.006);
-    } else {
-      sunset.flowBest = Math.max(sunset.flowBest, sunset.flow);
-      sunset.flow = Math.max(0, sunset.flow - dt * 2);
-    }
-    sunset.height01 = Math.max(0, Math.min(1, sunset.height01));
-    sunset.suspensionTime += dt;
-
-    // Track zone visits this run
-    lastZoneSet.add(World.getZoneForDistance(car.distance));
-
-    // World & audio reactive updates
-    World.update(dt, car.speed);
-    World.ensureAhead(Math.floor(car.distance / World.SEGMENT_LENGTH), 0.5);
-
-    Audio_.updateFromDriving({
-      accelAmount: accel,
-      braking: brake > 0.3,
-      turnAmount: input.steer,
-      smoothness: smoothnessScore,
-      sunset01: 1 - sunset.height01,
-      flow01: Math.min(1, sunset.flow / 8),
-    }, dt);
-
-    // Neon trail spawn while accelerating smoothly
-    if (accel > 0.5 && smoothnessScore > 0.6) {
-      neonTrail.push({ age: 0, xOff: (Math.random() - 0.5) * 0.15 });
-    }
-    neonTrail.forEach((t) => (t.age += dt));
-    neonTrail = neonTrail.filter((t) => t.age < 0.6);
-
-    if (sunset.height01 <= 0) {
-      sunset.flowBest = Math.max(sunset.flowBest, sunset.flow);
-      endRun();
-    }
-  }
-
-  // ---------------------------------------------------------------------
-  // Rendering (interpolated between fixed steps for smoothness)
-  // ---------------------------------------------------------------------
-  function render(alpha) {
-    const w = canvas.width / (Math.min(window.devicePixelRatio || 1, 2));
-    const h = canvas.height / (Math.min(window.devicePixelRatio || 1, 2));
-    ctx.clearRect(0, 0, w, h);
-
-    const renderX = prevCarX + (curCarX - prevCarX) * alpha;
-    const renderDist = prevDistance + (curDistance - prevDistance) * alpha;
-
-    const save = UI.getSave();
-    const sunStyle = unlockedSunStyle(save.lifetimeKm);
-    const flow01 = Math.min(1, sunset.flow / 8);
-
-    const result = World.render(ctx, w, h, renderDist, renderX, 1 - sunset.height01, flow01, sunStyle, World.getCurrentWeather());
-
-    drawNeonTrail(w, h);
-    drawCar(w, h, save.settings.car, flow01, Controls.state.brake);
-
-    // Global dusk: the whole scene (car included) sinks into darkness as the
-    // sun sets, so the light level tracks the sunset instead of staying flat.
-    const dusk = Math.pow(1 - sunset.height01, 1.7) * 0.48;
-    if (dusk > 0.01) {
-      ctx.fillStyle = `rgba(4, 1, 14, ${dusk.toFixed(3)})`;
-      ctx.fillRect(0, 0, w, h);
-    }
-
-    UI.updateHud(car.distance / 100000, result.zoneName, sunset.height01, car.speed * 220, sunset.suspensionTime, lineProximity);
-  }
-
-  // Lightens (positive percent) or darkens (negative percent) a '#rrggbb'
-  // hex color by a flat amount per channel. Used for simple body shading.
-  function shadeStyleColor(hex, percent) {
-    const num = parseInt(hex.replace('#', ''), 16);
-    const amt = Math.round(2.55 * percent);
-    let r = Math.min(255, Math.max(0, (num >> 16) + amt));
-    let g = Math.min(255, Math.max(0, ((num >> 8) & 0x00ff) + amt));
-    let b = Math.min(255, Math.max(0, (num & 0x0000ff) + amt));
-    return `rgb(${r}, ${g}, ${b})`;
-  }
-
-  function drawNeonTrail(w, h) {
-    if (neonTrail.length === 0) return;
-    const carScreenX = w / 2;
-    const carScreenY = h * 0.86;
-    ctx.save();
-    neonTrail.forEach((t) => {
-      const alpha = Math.max(0, 0.5 - t.age * 0.8);
-      if (alpha <= 0) return;
-      ctx.globalAlpha = alpha;
-      ctx.fillStyle = CAR_STYLES[UI.getSave().settings.car]?.color || '#ff3ea5';
-      const yy = carScreenY + t.age * 220;
-      ctx.beginPath();
-      ctx.ellipse(carScreenX + t.xOff * w * 0.3, yy, 10, 3, 0, 0, Math.PI * 2);
-      ctx.fill();
+    const g = World.at(R.d);
+    Audio_.update({
+      running: state === 'drive' || state === 'ending', speed: R.v, gas: input.gas, slide: R.drift ? 1 : clamp((Math.abs(R.lat) - 0.75) * 1.5, 0, 0.4),
+      offroad: R.dirt ? 1 : 0, boost: R.boosting ? 1 : 0, sun: R.sun, flow: R.flow, tunnel: g.tunnel ? 1 : 0,
+      rain: World.weather.wet, wind: World.weather.dust,
     });
-    ctx.restore();
   }
 
-  // Draws the player's car as a layered rear-view silhouette modeled on 80s
-  // wedge supercars (Testarossa/Countach-style): a wide, low, flat rear deck
-  // with fender flares that mostly conceal the wheels, horizontal engine-deck
-  // louvers, a thin wraparound taillight strip, a small greenhouse/roof bump,
-  // license plate + chosen icon, and a subtle lean/shake so it reads as a
-  // real car rather than a static box.
-  function drawCar(w, h, styleName, flow01, brakeAmount) {
-    const style = CAR_STYLES[styleName] || CAR_STYLES.testarossa;
-    const plate = UI.getSave().plate;
-    const shakeX = car.shake > 0 ? (Math.random() - 0.5) * car.shake * 10 : 0;
-    const cx = w / 2 + car.heading * 34 + shakeX;
-    const cy = h * 0.86;
-    // Wider and flatter than before — real wedge supercars read as low & broad
-    // from behind, not tall and boxy.
-    const carW = w * 0.19;
-    const carH = carW * 0.46;
+  // The menu's background drive
+  function attract(dt) {
+    R.v = 0.5; R.sun = 0.62; R.flow = 0.3;
+    const g = World.at(R.d);
+    R.yaw += (g.curve * 0.012 - R.yaw) * dt * 3;
+    R.x = Math.sin(clock * 0.12) * 0.12; R.wheel += dt * 12;
+    const b = R.d; R.d += R.v * UNITS * dt;
+    if (b < World.forkDist() && R.d >= World.forkDist()) World.commit(Math.random() - 0.5);
+    Audio_.update({ running: false, speed: 0, gas: 0, slide: 0, offroad: 0, boost: 0, sun: 0.7, flow: 0.4, tunnel: 0 });
+  }
 
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(car.heading * 0.14);
+  function smoke(dt) {
+    if (state !== 'menu' && (R.drift || (R.dirt && R.v > 0.2)) && Math.random() < 0.8) {
+      [-0.8, 0.8].forEach((x) => puffs.push({ x: x + (Math.random() - 0.5) * 0.2, y: 0.05, vx: (Math.random() - 0.5) * 1.2 - R.drift * 1.6, vy: 0.5 + Math.random() * 0.7, t: 0, life: 0.5 + Math.random() * 0.35, r: 0.16, dirt: R.dirt }));
+    }
+    puffs.forEach((p) => { p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; if (p.spark) p.vy -= 9 * dt; });
+    puffs = puffs.filter((p) => p.t < p.life);
+  }
 
-    // --- Single large ground shadow: one soft radial pool under the whole
-    // car (body + both wheels), replacing the old stack of overlapping
-    // per-wheel/rocker shadows that read as visual noise.
-    const shadowG = ctx.createRadialGradient(0, carH * 0.58, 0, 0, carH * 0.58, carW * 0.72);
-    shadowG.addColorStop(0, 'rgba(0,0,0,0.5)');
-    shadowG.addColorStop(0.65, 'rgba(0,0,0,0.35)');
-    shadowG.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = shadowG;
-    ctx.save();
-    ctx.translate(0, carH * 0.58);
-    ctx.scale(1, 0.22);
-    ctx.beginPath();
-    ctx.arc(0, 0, carW * 0.72, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+  // First-run coaching: one short prompt at a time, each cleared by doing it
+  function tips(dt, input) {
+    if (UI.getSave().tutorialDone) return;
+    const t = Controls.device === 'touch' || usesTouch(), p = Controls.device === 'pad';
+    const list = [
+      [t ? 'Slide your left thumb to steer' : p ? 'Steer with the left stick, right trigger is gas' : autoGas() ? 'Steer with ← →' : 'Hold ↑ for gas, steer with ← →', () => (R.steered += Math.abs(input.steer) * dt) > 1],
+      ['Squeeze past traffic: near misses fill your boost', () => R.n.near > 0 || R.tipT > 16],
+      [t ? 'Turn and tap DRIFT to slide through corners' : p ? 'Tap the left trigger while turning to drift' : 'Tap SPACE while turning to drift', () => R.n.drift > 0.5 || R.tipT > 16],
+      [(t ? 'Hold BOOST' : p ? 'Hold X' : 'Hold SHIFT') + ' to boost: going fast is what lifts the sun', () => R.n.boost > 0.4 || R.tipT > 12],
+      ['Pick a side at the fork to choose your route', () => R.n.stage > 0],
+    ];
+    if (R.tip >= list.length) { UI.tip(''); UI.getSave().tutorialDone = true; UI.persist(); return; }
+    R.tipT += dt;
+    UI.tip(list[R.tip][0]);
+    if (list[R.tip][1]() && R.tipT > 1.2) { R.tip++; R.tipT = 0; }
+  }
 
-    // --- Rear wheels: wide stance, tucked low so the fender flares conceal
-    // the top of the tire, as on a real low-slung sports car.
-    drawWheel(-carW * 0.42, carH * 0.48, carW * 0.13, car.wheelAngle, car.speed, style.spoke);
-    drawWheel(carW * 0.42, carH * 0.48, carW * 0.13, car.wheelAngle, car.speed, style.spoke);
+  function finish(quit) {
+    const km = (R.d - START_D) / World.KM;
+    const why = Object.entries(R.lost).sort((a, b) => b[1] - a[1])[0];
+    const result = UI.recordRun({ km, score: Math.round(R.score), time: R.time, n: R.n, route: World.route.slice(), daily: mode === 'daily', trace: R.trace, sides: R.sides, won: R.won, oceanTime: R.oceanTime, why: why[1] > 0.12 ? why[0] : 'time' });
+    if (quit) return;
+    state = 'over'; UI.showHud(false); UI.showGameOver(result);
+  }
 
-    // --- Body: wide flat rear deck with bulging fender flares over each wheel well ---
-    if (flow01 > 0.05) { ctx.shadowColor = style.color; ctx.shadowBlur = 16 * flow01; }
-    ctx.fillStyle = style.color;
-    ctx.beginPath();
-    ctx.moveTo(-carW * 0.5, carH * 0.02);
-    // left fender flare bulges downward/outward to partially cover the wheel
-    ctx.quadraticCurveTo(-carW * 0.58, carH * 0.24, -carW * 0.48, carH * 0.4);
-    ctx.quadraticCurveTo(-carW * 0.4, carH * 0.46, -carW * 0.3, carH * 0.42);
-    ctx.lineTo(carW * 0.3, carH * 0.42);
-    // right fender flare
-    ctx.quadraticCurveTo(carW * 0.4, carH * 0.46, carW * 0.48, carH * 0.4);
-    ctx.quadraticCurveTo(carW * 0.58, carH * 0.24, carW * 0.5, carH * 0.02);
-    ctx.quadraticCurveTo(carW * 0.5, -carH * 0.06, carW * 0.4, -carH * 0.09);
-    ctx.lineTo(-carW * 0.4, -carH * 0.09);
-    ctx.quadraticCurveTo(-carW * 0.5, -carH * 0.06, -carW * 0.5, carH * 0.02);
-    ctx.closePath();
-    ctx.fill();
+  // ----- Rendering ---------------------------------------------------------------------------------
+  function ghostActor(time) {
+    const g = mode === 'daily' && state !== 'menu' && UI.dailyGhost();
+    if (!g || !g.trace.length) return null;
+    const f = time / 0.2, i = Math.floor(f) * 2;
+    if (i + 3 >= g.trace.length) return null;
+    const d = lerp(g.trace[i], g.trace[i + 2], f % 1), x = lerp(g.trace[i + 1], g.trace[i + 3], f % 1);
+    const st = Math.floor(d / (World.STAGE * World.SEG));
+    if (st > World.stage + 1) return null;
+    for (let k = 0; k < Math.min(st, World.stage); k++) if (g.sides[k] !== R.sides[k]) return null; // it went another way
+    return { d, x, branch: st > World.stage ? g.sides[st - 1] : 0, draw: (c, sx, sy, m) => { c.globalAlpha = 0.38; CarArt.draw(c, CarArt.PLAYER_CARS[g.car] || CarArt.PLAYER_CARS.testarossa, g.car, sx, sy, m, { yaw: 0, color: '#8ff4ff', dpr }); c.globalAlpha = 1; } };
+  }
 
-    // Dark lower bumper/valance band — grounds the body visually and reads
-    // as a real rear bumper instead of paint going all the way to the road.
-    ctx.fillStyle = 'rgba(16,14,20,0.9)';
-    pathCapsule(0, carH * 0.36, carW * 0.44, carH * 0.06);
-    ctx.fill();
+  function drawPlayer(c, sx, sy, m) {
+    const save = UI.getSave();
+    const spec = CarArt.PLAYER_CARS[R.car];
+    const dark = clamp(1 - R.sun * 1.5 + World.inTunnel * 0.6 + World.weather.storm * 0.6 + R.night * 0.7, 0, 1);
+    if (dark > 0.05 && state !== 'over') { // headlights
+      c.save(); c.globalCompositeOperation = 'lighter'; c.translate(sx + R.yaw * m * 5, sy - m * 1.7); c.scale(1, 0.42);
+      const g = c.createRadialGradient(0, 0, 0, 0, 0, m * 2.7);
+      g.addColorStop(0, `rgba(255,236,190,${0.3 * dark})`); g.addColorStop(1, 'rgba(255,236,190,0)');
+      c.fillStyle = g; c.fillRect(-m * 2.7, -m * 2.7, m * 5.4, m * 5.4); c.restore();
+    }
+    const bounce = Math.sin(clock * 31) * R.v * 0.006 * m + (R.dirt ? (Math.random() - 0.5) * 0.07 * m : 0);
+    if (R.safe > 0 && state === 'drive' && Math.floor(clock * 14) % 2) c.globalAlpha = 0.55;
+    if (R.boosting) {
+      c.save(); c.globalCompositeOperation = 'lighter';
+      (spec.exhaust === 1 ? [-0.42] : [-0.45, 0.45]).forEach((x) => {
+        const l = 0.45 + Math.random() * 0.25, fx = sx + x * m, fy = sy - 0.3 * m;
+        const g = c.createRadialGradient(fx, fy, 0, fx, fy + l * 0.3 * m, l * m);
+        g.addColorStop(0, 'rgba(190,240,255,0.95)'); g.addColorStop(0.25, 'rgba(70,170,255,0.7)'); g.addColorStop(0.6, 'rgba(255,60,190,0.3)'); g.addColorStop(1, 'rgba(255,60,190,0)');
+        c.fillStyle = g; c.beginPath(); c.ellipse(fx, fy + l * 0.28 * m, 0.24 * m, l * m * 0.75, 0, 0, 7); c.fill();
+      });
+      c.restore();
+    }
+    CarArt.draw(c, spec, R.car, sx, sy + bounce, m, { yaw: R.yaw, brake: state === 'drive' && Controls.state.brake > 0.1, plate: save.plate, tread: R.v < 0.02 ? 0 : Math.floor(R.wheel) % 2, dpr });
+    c.globalAlpha = 1;
+    puffs.forEach((p) => {
+      const k = p.t / p.life, r = (p.r + (p.spark ? 0 : k * 0.55)) * m;
+      c.globalAlpha = (1 - k) * (p.spark ? 1 : 0.34);
+      c.fillStyle = p.spark ? '#ffd27a' : p.dirt ? '#b98a78' : '#f3dcec';
+      c.beginPath(); c.arc(sx + p.x * m, sy - p.y * m, r, 0, 7); c.fill();
+    });
+    c.globalAlpha = 1;
+  }
 
-    // Specular highlight streak across the upper body — sells a glossy,
-    // curved painted surface instead of a flat-shaded block.
-    ctx.save();
-    ctx.globalAlpha = 0.16;
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.moveTo(-carW * 0.36, -carH * 0.06);
-    ctx.quadraticCurveTo(0, -carH * 0.14, carW * 0.36, -carH * 0.06);
-    ctx.lineTo(carW * 0.32, -carH * 0.01);
-    ctx.quadraticCurveTo(0, -carH * 0.08, -carW * 0.32, -carH * 0.01);
-    ctx.closePath();
-    ctx.fill();
-    ctx.restore();
+  // Amber chevrons on the road, showing where an indicating car is about to go
+  function laneArrow(c, sx, sy, m, t) {
+    if (m < 5) return;
+    const near = Math.min(1, (m - 5) / 6), sweep = (t.sigT * 2.2) % 1;
+    c.lineJoin = 'miter'; c.lineWidth = Math.max(1.5, m * 0.13); c.strokeStyle = '#ffb52e';
+    for (let i = 0; i < 3; i++) {
+      const x = sx + t.sig * m * (1.45 + i * 0.6), w = m * 0.3 * t.sig, h = m * 0.2;
+      c.globalAlpha = near * (0.35 + 0.65 * Math.max(0, 1 - Math.abs(sweep * 3 - i)));
+      c.beginPath(); c.moveTo(x - w, sy - h * 1.6); c.lineTo(x, sy - h * 0.7); c.lineTo(x - w, sy + h * 0.3); c.stroke();
+    }
+    c.globalAlpha = 1;
+  }
 
-    // --- Engine-deck louvers: a bank of thin horizontal slats across the
-    // upper rear deck, the signature Testarossa/Countach "vent" detail that
-    // most reads as "a real car" rather than a plain painted box.
-    ctx.save();
-    ctx.globalAlpha = 0.5;
-    ctx.strokeStyle = shadeStyleColor(style.color, -45);
-    ctx.lineWidth = Math.max(1, carH * 0.018);
-    const louverY0 = -carH * 0.07, louverY1 = carH * 0.0;
-    for (let i = 0; i < 6; i++) {
-      const ly = louverY0 + (louverY1 - louverY0) * (i / 5);
-      ctx.beginPath();
-      ctx.moveTo(-carW * 0.33, ly);
-      ctx.lineTo(carW * 0.33, ly);
+  function render(a) {
+    const d = lerp(prev.d, R.d, a), x = lerp(prev.x, R.x, a), cx = lerp(prev.camX, camX, a);
+    const low = state === 'drive' && !R.arriveT ? clamp((0.24 - R.sun) / 0.24, 0, 1) : 0;
+    const back = (1 - a) * DT * UNITS;
+    const actors = [];
+    if (state !== 'menu') traffic.forEach((t) => actors.push({
+      d: t.d - t.v * back, x: t.x, branch: t.branch,
+      draw: (c, sx, sy, m, haze, ang) => {
+        const lit = t.sig && Math.floor(t.sigT * 5) % 2 === 0, sky = World.weather, murk = Math.max(sky.fog, sky.dust);
+        if (t.sig && t.sigT < SIGNAL + MOVE * 0.6) laneArrow(c, sx, sy, m, t);
+        c.globalAlpha = Math.max(0.12, 1 - haze * (0.75 + murk * 0.25));
+        CarArt.draw(c, CarArt.TRAFFIC_CARS[t.type], t.type, sx, sy, m, { yaw: clamp(t.lean * 0.3 - ang * 0.55, -0.33, 0.33), color: t.paint, brake: t.brake, signal: lit ? t.sig : 0, glow: Math.max(murk, sky.storm * 0.6, R.night * 0.5) * 0.85, dpr });
+        c.globalAlpha = 1;
+      },
+    }));
+    const ghost = ghostActor(R.time);
+    if (ghost) actors.push(ghost);
+    if (!UI.inGarage()) actors.push({ d, x, branch: 0, draw: drawPlayer });
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (shake > 0 && !calm) ctx.translate((Math.random() - 0.5) * shake * 16, (Math.random() - 0.5) * shake * 10);
+    const save = UI.getSave();
+    const v = World.render(ctx, W, H, { dist: d, x, camX: cx, depth, sun: R.sun, flow: R.flow, sunStyle: R.night > 0.4 ? 'moon' : sunStyle(save.lifetimeKm), night: R.night, calm, speed01: Math.min(1, R.v), low }, actors);
+
+    // Speed streaks at the edges
+    const rush = clamp((R.v - 0.9) / 0.4, 0, 1) * (calm ? 0 : 1);
+    if (rush > 0 && state === 'drive') {
+      ctx.strokeStyle = `rgba(255,240,250,${0.26 * rush})`; ctx.lineWidth = 1.6; ctx.beginPath();
+      for (let i = 0; i < 26; i++) {
+        const an = i * 2.399 + Math.floor(clock * 14 + i * 0.37) * 1.7, r0 = v.S * (0.72 + ((i * 0.618 + clock * 3) % 1) * 0.6), r1 = r0 + v.S * 0.22 * rush;
+        ctx.moveTo(W / 2 + Math.cos(an) * r0, v.hy + Math.sin(an) * r0 * 0.75); ctx.lineTo(W / 2 + Math.cos(an) * r1, v.hy + Math.sin(an) * r1 * 0.75);
+      }
       ctx.stroke();
     }
-    ctx.restore();
-
-    // --- Roof / cabin silhouette. Two variants: the default low fastback
-    // greenhouse bump, or (944) a rounded glass hatch dome.
-    if (style.bubble) {
-      ctx.beginPath();
-      ctx.moveTo(-carW * 0.26, -carH * 0.09);
-      ctx.bezierCurveTo(-carW * 0.23, -carH * 0.55, carW * 0.23, -carH * 0.55, carW * 0.26, -carH * 0.09);
-      ctx.closePath();
-      ctx.fill();
-    } else {
-      ctx.beginPath();
-      ctx.moveTo(-carW * 0.24, -carH * 0.09);
-      ctx.quadraticCurveTo(-carW * 0.2, -carH * (0.32 + style.wedge), -carW * 0.14, -carH * (0.3 + style.wedge));
-      ctx.lineTo(carW * 0.14, -carH * (0.3 + style.wedge));
-      ctx.quadraticCurveTo(carW * 0.2, -carH * (0.32 + style.wedge), carW * 0.24, -carH * 0.09);
-      ctx.closePath();
-      ctx.fill();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // Edge glow: a warning when the sun is low, a jolt when you hit something
+    const warn = low * (0.35 + 0.2 * Math.sin(clock * 6));
+    if (warn > 0.01 || flash > 0.01) {
+      const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.42, W / 2, H / 2, Math.hypot(W, H) * 0.56);
+      g.addColorStop(0, 'rgba(255,40,110,0)'); g.addColorStop(1, `rgba(255,40,110,${Math.min(0.75, warn + flash)})`);
+      ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
     }
-    ctx.shadowBlur = 0;
-
-    // Side mirrors poking out at the base of the greenhouse
-    ctx.fillStyle = shadeStyleColor(style.color, -25);
-    [-1, 1].forEach((side) => {
-      ctx.fillRect(side * carW * 0.3 - carW * 0.025, -carH * 0.24, carW * 0.05, carH * 0.07);
-    });
-
-    // Rear windshield accent (wider curved glass on the bubble hatch)
-    ctx.fillStyle = style.accent;
-    if (style.bubble) {
-      ctx.beginPath();
-      ctx.moveTo(-carW * 0.19, -carH * 0.11);
-      ctx.bezierCurveTo(-carW * 0.165, -carH * 0.44, carW * 0.165, -carH * 0.44, carW * 0.19, -carH * 0.11);
-      ctx.closePath();
-      ctx.fill();
-    } else {
-      ctx.beginPath();
-      ctx.moveTo(-carW * 0.11, -carH * 0.1);
-      ctx.lineTo(-carW * 0.085, -carH * 0.24);
-      ctx.lineTo(carW * 0.085, -carH * 0.24);
-      ctx.lineTo(carW * 0.11, -carH * 0.1);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    // DeLorean-style rear-window louvers: horizontal slats over the glass
-    if (style.louvers) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(20,20,25,0.75)';
-      ctx.lineWidth = Math.max(1, carH * 0.02);
-      for (let i = 0; i < 5; i++) {
-        const ly = -carH * (0.115 + i * 0.03);
-        const lw2 = carW * (0.105 - i * 0.008);
-        ctx.beginPath();
-        ctx.moveTo(-lw2, ly);
-        ctx.lineTo(lw2, ly);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    // Countach-style rear wing: two struts up from the deck + a curved blade
-    if (style.wing) {
-      ctx.fillStyle = shadeStyleColor(style.color, -35);
-      ctx.fillRect(-carW * 0.3, -carH * 0.38, carW * 0.05, carH * 0.31);
-      ctx.fillRect(carW * 0.25, -carH * 0.38, carW * 0.05, carH * 0.31);
-      ctx.beginPath();
-      ctx.moveTo(-carW * 0.5, -carH * 0.36);
-      ctx.quadraticCurveTo(0, -carH * 0.5, carW * 0.5, -carH * 0.36);
-      ctx.lineTo(carW * 0.5, -carH * 0.28);
-      ctx.quadraticCurveTo(0, -carH * 0.42, -carW * 0.5, -carH * 0.28);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    // --- Model-specific taillights (brake glow + blinking amber turn signal)
-    drawTaillights(style, carW, carH, brakeAmount > 0.08, car.wheelAngle);
-
-    // --- Exhaust tips under the bumper
-    const pipes = style.exhaust || 2;
-    for (let i = 0; i < pipes; i++) {
-      const px = (i - (pipes - 1) / 2) * carW * 0.07;
-      ctx.fillStyle = '#2a2a2c';
-      ctx.beginPath();
-      ctx.ellipse(px, carH * 0.47, carW * 0.024, carH * 0.03, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#000';
-      ctx.beginPath();
-      ctx.ellipse(px, carH * 0.47, carW * 0.014, carH * 0.018, 0, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // --- License plate, centered on the rear bumper, with the chosen icon beside the text ---
-    ctx.save();
-    ctx.fillStyle = plate.color || '#ffffff';
-    const plateW = carW * 0.38, plateH = carH * 0.16;
-    ctx.fillRect(-plateW / 2, carH * 0.2, plateW, plateH);
-    ctx.strokeStyle = '#222';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(-plateW / 2, carH * 0.2, plateW, plateH);
-    ctx.fillStyle = (plate.color === '#111111') ? '#eee' : '#111';
-    ctx.font = `${Math.max(6, plateH * 0.6)}px monospace`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText((plate.text || 'SUNSET1').slice(0, 7), plateW * 0.1, carH * 0.2 + plateH / 2);
-    // Small plate icon (palm/cactus/sun/skyline) on the left edge of the plate
-    ctx.font = `${Math.max(7, plateH * 0.75)}px sans-serif`;
-    ctx.fillText(plate.icon || '🌴', -plateW / 2 + plateW * 0.1, carH * 0.2 + plateH / 2);
-    ctx.restore();
-
-    ctx.restore();
-  }
-
-  // Model-specific taillight treatments. All variants support a brake glow
-  // and a blinking amber turn signal on the side the car is steering toward.
-  function drawTaillights(style, carW, carH, braking, steerAmt) {
-    const litRed = braking ? '#ff2d4d' : '#8a1626';
-    const amberSide = Math.abs(steerAmt) > 0.15 ? Math.sign(steerAmt) : 0;
-    const blinkOn = Math.floor(performance.now() / 380) % 2 === 0;
-    ctx.save();
-    if (braking) { ctx.shadowColor = '#ff1030'; ctx.shadowBlur = 22; }
-
-    if (style.tail === 'slats') {
-      // Testarossa: full-width black grille with glowing strips behind slats
-      ctx.fillStyle = '#141216';
-      ctx.fillRect(-carW * 0.45, carH * 0.06, carW * 0.9, carH * 0.14);
-      for (let i = 0; i < 3; i++) {
-        const y = carH * (0.078 + i * 0.042);
-        [-1, 1].forEach((side) => {
-          const turn = side === amberSide && blinkOn;
-          ctx.fillStyle = turn ? '#ffb84d' : litRed;
-          ctx.globalAlpha = braking || turn ? 0.95 : 0.55;
-          ctx.fillRect(side === -1 ? -carW * 0.43 : carW * 0.02, y, carW * 0.41, carH * 0.02);
-        });
-      }
-      ctx.globalAlpha = 1;
-    } else if (style.tail === 'quads') {
-      // Countach: two pairs of squared lamps in the corners
-      [-1, 1].forEach((side) => {
-        const turn = side === amberSide && blinkOn;
-        for (let i = 0; i < 2; i++) {
-          const x = side * carW * (0.44 - i * 0.11) - carW * 0.045;
-          ctx.fillStyle = turn && i === 0 ? '#ffb84d' : litRed;
-          ctx.fillRect(x, carH * 0.07, carW * 0.09, carH * 0.09);
-          ctx.fillStyle = 'rgba(0,0,0,0.35)';
-          ctx.fillRect(x, carH * 0.07, carW * 0.09, carH * 0.022);
-        }
-      });
-    } else if (style.tail === 'band') {
-      // 944: soft full-width rounded light band with brighter corner lenses
-      ctx.fillStyle = braking ? 'rgba(255,45,77,0.55)' : 'rgba(122,16,32,0.4)';
-      pathCapsule(0, carH * 0.115, carW * 0.44, carH * 0.05);
-      ctx.fill();
-      [-1, 1].forEach((side) => {
-        const turn = side === amberSide && blinkOn;
-        ctx.fillStyle = turn ? '#ffb84d' : litRed;
-        pathCapsule(side * carW * 0.335, carH * 0.115, carW * 0.1, carH * 0.04);
-        ctx.fill();
-      });
-    } else {
-      // DeLorean: rectangular grid clusters, outermost cell is the signal
-      [-1, 1].forEach((side) => {
-        const turn = side === amberSide && blinkOn;
-        const x0 = side * carW * 0.45 - (side > 0 ? carW * 0.24 : 0);
-        for (let i = 0; i < 3; i++) {
-          const outermost = (side < 0 && i === 0) || (side > 0 && i === 2);
-          ctx.fillStyle = outermost && turn ? '#ffb84d' : litRed;
-          ctx.fillRect(x0 + i * carW * 0.085, carH * 0.07, carW * 0.07, carH * 0.1);
-        }
-      });
-    }
-    ctx.restore();
-  }
-
-  // Draws a rounded-rectangle "capsule" (stadium) path — a straight-sided
-  // shape with semicircular caps — used for the tire/rim so wheels read as
-  // having real cylindrical thickness instead of collapsing into a paper-thin
-  // ellipse when the car drives straight and steerAngle ~= 0.
-  function pathCapsule(cx, cy, halfW, halfH) {
-    const rad = Math.min(halfW, halfH);
-    ctx.beginPath();
-    if (ctx.roundRect) {
-      ctx.roundRect(cx - halfW, cy - halfH, halfW * 2, halfH * 2, rad);
-    } else {
-      // Manual fallback path for browsers without roundRect support.
-      ctx.moveTo(cx - halfW, cy - halfH + rad);
-      ctx.arcTo(cx - halfW, cy - halfH, cx, cy - halfH, rad);
-      ctx.arcTo(cx + halfW, cy - halfH, cx + halfW, cy - halfH + rad, rad);
-      ctx.lineTo(cx + halfW, cy + halfH - rad);
-      ctx.arcTo(cx + halfW, cy + halfH, cx, cy + halfH, rad);
-      ctx.arcTo(cx - halfW, cy + halfH, cx - halfW, cy + halfH - rad, rad);
-      ctx.closePath();
+    if (state === 'drive' || state === 'ending') {
+      UI.hud({ km: (R.d - START_D) / World.KM, score: R.score, kmh: R.v * KMH, combo: R.combo, comboT: R.comboT / 5, boost: R.boost, boosting: R.boosting, choice: World.forkDist() - R.d < 26000 && !World.choice.goal ? World.choice : null, x: R.x,
+        goal: R.won ? 0 : (World.GOAL * World.STAGE * World.SEG - START_D) / World.KM, trend: R.trend, last: R.last, lastMax: R.lastMax, moon: R.won });
     }
   }
 
-  // Draws a single wheel viewed from behind the car. The tire is rendered as
-  // a capsule (stadium) rather than a flat ellipse, so it always shows real
-  // sidewall thickness — even dead-on when driving straight — instead of
-  // collapsing into a hairline sliver. Widens/opens up as the car steers,
-  // revealing more of the metallic rim, just like a real wheel's visible
-  // profile changes when turning.
-  //
-  // Spin cues (all driven by the shared `wheelSpin` odometer):
-  //  - tread grooves scroll down the visible back of the tire
-  //  - rim spokes/holes rotate, smearing into a blur ring at high speed
-  //  - a valve-stem glint orbits the rim, showing rotation direction
-  function drawWheel(x, y, r, steerAngle, speed01, spokeStyle) {
-    ctx.save();
-    ctx.translate(x, y);
-    const openness = Math.min(1, Math.abs(steerAngle)); // 0 = dead straight, 1 = full lock
-    // Viewed dead-on from behind, a tire shows its full cylindrical width —
-    // so the base thickness is high, and steering only *slightly* opens the
-    // profile while tilting it, like a real wheel turning under the arches.
-    const halfW = r * (0.62 + openness * 0.22);
-    ctx.rotate(steerAngle * 0.22); // gentle tilt sells the angled-wheel look
+  // ----- Loop -----------------------------------------------------------------------------------------
+  let last = 0, acc = 0;
 
-    // Outer tire: dark rubber capsule
-    ctx.fillStyle = '#0a0a0a';
-    pathCapsule(0, 0, halfW, r);
-    ctx.fill();
-
-    // Scrolling tread: horizontal grooves rolling downward with wheel spin,
-    // bulged to wrap the tire's curvature — the wheel visibly rotates even
-    // viewed dead-on from behind while driving straight.
-    ctx.save();
-    pathCapsule(0, 0, halfW, r);
-    ctx.clip();
-    ctx.strokeStyle = 'rgba(58,58,58,0.9)';
-    ctx.lineWidth = Math.max(1, r * 0.07);
-    const spacing = r * 0.34;
-    const off = (((wheelSpin * r * 0.45) % spacing) + spacing) % spacing;
-    for (let ty = -r - spacing; ty <= r + spacing; ty += spacing) {
-      const yy = ty + off;
-      const bulge = Math.sqrt(Math.max(0, 1 - (yy / (r * 1.05)) ** 2));
-      ctx.beginPath();
-      ctx.moveTo(-halfW, yy);
-      ctx.quadraticCurveTo(0, yy + r * 0.14 * bulge, halfW, yy);
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    // Lighter sidewall ring
-    ctx.strokeStyle = 'rgba(70,70,70,0.65)';
-    ctx.lineWidth = Math.max(1, r * 0.09);
-    pathCapsule(0, 0, halfW * 0.82, r * 0.86);
-    ctx.stroke();
-
-    // Inner rim (metallic), noticeably smaller than the tire so a sidewall band shows
-    const rimHalfW = halfW * 0.55, rimR = r * 0.58;
-    ctx.fillStyle = '#3a3a3a';
-    pathCapsule(0, 0, rimHalfW, rimR);
-    ctx.fill();
-
-    // Rim detail (per car model), squashed to the capsule width & rotating
-    ctx.save();
-    pathCapsule(0, 0, rimHalfW, rimR);
-    ctx.clip();
-    ctx.scale(rimHalfW / rimR, 1);
-    ctx.rotate(wheelSpin);
-    const detailAlpha = 0.45 + openness * 0.5;
-    if (spokeStyle === 'hole') {
-      // Countach-style 5-hole rim
-      ctx.fillStyle = `rgba(18,18,18,${detailAlpha})`;
-      for (let i = 0; i < 5; i++) {
-        const a = (i / 5) * Math.PI * 2;
-        ctx.beginPath();
-        ctx.arc(Math.cos(a) * rimR * 0.55, Math.sin(a) * rimR * 0.55, rimR * 0.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    } else if (spokeStyle === 'dial') {
-      // 944 "phone-dial" rim: ring of small bright circles
-      ctx.fillStyle = `rgba(205,205,210,${detailAlpha})`;
-      for (let i = 0; i < 7; i++) {
-        const a = (i / 7) * Math.PI * 2;
-        ctx.beginPath();
-        ctx.arc(Math.cos(a) * rimR * 0.6, Math.sin(a) * rimR * 0.6, rimR * 0.14, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    } else {
-      // Classic 5-spoke star
-      ctx.strokeStyle = `rgba(190,190,190,${detailAlpha})`;
-      ctx.lineWidth = Math.max(1, r * 0.14);
-      for (let i = 0; i < 5; i++) {
-        const a = (i / 5) * Math.PI * 2;
-        ctx.beginPath();
-        ctx.moveTo(0, 0);
-        ctx.lineTo(Math.cos(a) * rimR * 0.85, Math.sin(a) * rimR * 0.85);
-        ctx.stroke();
-      }
-    }
-    ctx.restore();
-
-    // At high speed the rim detail smears into a translucent blur ring
-    if (speed01 > 0.55) {
-      ctx.globalAlpha = Math.min(0.5, (speed01 - 0.55) * 1.2);
-      ctx.fillStyle = '#4a4a4a';
-      pathCapsule(0, 0, rimHalfW * 0.9, rimR * 0.9);
-      ctx.fill();
-      ctx.globalAlpha = 1;
-    }
-
-    // Orbiting valve-stem glint — reads as rotation even at low speed
-    ctx.fillStyle = 'rgba(230,230,235,0.8)';
-    ctx.beginPath();
-    ctx.ellipse(
-      Math.cos(wheelSpin) * rimHalfW * 0.75,
-      Math.sin(wheelSpin) * rimR * 0.75,
-      Math.max(1, r * 0.05), Math.max(1, r * 0.05), 0, 0, Math.PI * 2
-    );
-    ctx.fill();
-
-    // Center hub cap
-    ctx.fillStyle = '#141414';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, rimHalfW * 0.4, rimR * 0.22, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.restore();
-  }
-
-  // ---------------------------------------------------------------------
-  // Main loop
-  // ---------------------------------------------------------------------
-  function loop(now) {
-    requestAnimationFrame(loop);
-
-    if (Controls.consumePause() && state === STATE.PLAYING) pauseRun();
-
-    if (state === STATE.COUNTDOWN) {
-      let cdt = (now - lastFrameTime) / 1000;
-      lastFrameTime = now;
-      countdownT -= Math.min(cdt, 0.1);
-      UI.setCountdownText(countdownT > 2 ? '3' : countdownT > 1 ? '2' : countdownT > 0 ? '1' : 'GO!');
-      render(1); // static scene behind the overlay
-      if (countdownT <= -0.7) {
-        UI.hideCountdown();
-        state = STATE.PLAYING;
-        accumulator = 0;
-        lastFrameTime = performance.now();
-      }
+  // Picture quality. If frames are slow, try drawing fewer pixels. If that
+  // doesn't help, the browser itself is limiting the frame rate (to save
+  // battery, say), so go straight back to full quality.
+  const pace = { sum: 0, n: 0, slow: 0, good: 0, limit: 0, trial: null, wait: 12 };
+  function setQuality(q) { quality = q; resize(); }
+  function watchPace(dt) {
+    if (dt > 0.12) return; // a pause or a hidden tab, not slowness
+    pace.sum += dt;
+    if (++pace.n < 45) return;
+    const avg = pace.sum / pace.n;
+    pace.sum = 0; pace.n = 0;
+    if (pace.trial) {
+      if (avg > pace.trial.before * 0.88) { setQuality(pace.trial.quality); pace.limit = avg; }
+      pace.trial = null; pace.slow = 0;
       return;
     }
-
-    if (state !== STATE.PLAYING) {
-      lastFrameTime = now;
-      return;
+    if (pace.limit && avg < pace.limit * 0.8) pace.limit = 0; // the limit was lifted
+    if (avg > 0.0205 && avg > pace.limit * 1.2) {
+      pace.good = 0;
+      if (++pace.slow >= 2 && quality > 0.55) { pace.trial = { quality, before: avg }; pace.wait = Math.min(120, pace.wait * 2); setQuality(Math.max(0.5, quality * 0.65)); }
+    } else {
+      pace.slow = 0;
+      if (quality < 1 && ++pace.good >= pace.wait) { pace.good = 0; setQuality(Math.min(1, quality * 1.25)); }
     }
-
-    let dt = (now - lastFrameTime) / 1000;
-    lastFrameTime = now;
-    dt = Math.min(dt, 0.1); // avoid spiral of death on tab-switch
-
-    accumulator += dt;
-    while (accumulator >= FIXED_DT) {
-      update(FIXED_DT);
-      accumulator -= FIXED_DT;
-    }
-    render(accumulator / FIXED_DT);
+  }
+  function frame(now) {
+    requestAnimationFrame(frame);
+    Controls.pollPad();
+    const dt = Math.min(0.1, (now - last) / 1000 || 0);
+    last = now;
+    UI.tick(now / 1000);
+    if (state === 'pause') { Audio_.update({ running: false, speed: 0, gas: 0, slide: 0, offroad: 0, boost: 0, sun: R.sun, flow: 0, tunnel: 0 }); return; }
+    watchPace(dt);
+    CarArt.warmStep(PAINTS);
+    acc += dt;
+    while (acc >= DT) { step(DT); acc -= DT; if (state === 'pause') { acc = 0; return; } }
+    render(acc / DT);
   }
 
-  // ---------------------------------------------------------------------
-  // Wire up UI actions
-  // ---------------------------------------------------------------------
-  UI.on('startDrive', () => { lastZoneSet = new Set(); startRun(); });
-  UI.on('pauseRequested', pauseRun);
-  UI.on('resumeRequested', resumeRun);
-  UI.on('quitRequested', quitToMenu);
-  UI.on('restartRequested', () => { lastZoneSet = new Set(); startRun(); });
-  UI.on('settingsChanged', (settings) => {
-    Audio_.setEnabled(settings.soundOn);
-  });
-  UI.on('orientationChanged', (isLandscape) => {
-    if (!isLandscape && state === STATE.PLAYING) pauseRun();
-  });
+  // ----- Wiring ------------------------------------------------------------------------------------------
+  UI.on('start', () => start('free'));
+  UI.on('daily', () => start('daily'));
+  UI.on('restart', () => start(mode));
+  UI.on('pause', pause);
+  UI.on('resume', resume);
+  UI.on('menu', toMenu);
+  UI.on('night', intoTheNight);
+  UI.on('finish', () => { if (state === 'arrive') finish(false); });
+  UI.on('volumes', () => { Audio_.init(); applyVolumes(); });
+  UI.on('car', () => { if (state === 'menu') R.car = UI.getSave().settings.car; });
+  UI.on('click', () => { Audio_.init(); Audio_.fx('click'); });
+  UI.on('portrait', pause);
+  Controls.on('pause', () => { if (state === 'drive') pause(); else if (state === 'pause' && !UI.back()) resume(); else if (state !== 'pause') UI.back(); });
+  Controls.on('restart', () => { if (['over', 'drive', 'pause', 'arrive'].includes(state)) { if (state !== 'over') finish(true); start(mode); } });
+  Controls.on('mute', () => { UI.toggleMute(); applyVolumes(); });
+  Controls.on('blur', pause);
+  ['menuMove', 'menuSide', 'confirm'].forEach((n) => Controls.on(n, (v) => UI[n](v)));
 
-  // Auto-pause whenever the player switches to another tab, app or window —
-  // both signals are needed: visibilitychange covers tab switches/minimize,
-  // blur covers alt-tabbing to another app while the tab stays visible.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) pauseRun();
-  });
-  window.addEventListener('blur', () => pauseRun());
+  UI.init(); Controls.initTouch(); resize(); World.warm(); newRun((Math.random() * 1e9) >>> 0);
+  // Browsers only allow sound after a tap or key press
+  ['pointerdown', 'keydown'].forEach((e) => window.addEventListener(e, () => { Audio_.init(); applyVolumes(); }, { once: true }));
+  ['pointerup', 'keydown', 'touchend'].forEach((e) => window.addEventListener(e, () => Audio_.resume(), { passive: true }));
+  requestAnimationFrame(frame);
 
-  // ---------------------------------------------------------------------
-  // Boot
-  // ---------------------------------------------------------------------
-  function boot() {
-    UI.init();
-    Controls.initTouch();
-    resizeCanvas();
-    // Safety net: some browsers keep the AudioContext suspended even after a
-    // click if it wasn't created perfectly in sync with the gesture. Any
-    // subsequent pointer/key interaction retries the resume.
-    const resumeAudioOnGesture = () => Audio_.resume();
-    ['pointerdown', 'keydown', 'touchstart'].forEach((evt) =>
-      window.addEventListener(evt, resumeAudioOnGesture, { passive: true })
-    );
-    requestAnimationFrame(loop);
-  }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot);
-  } else {
-    boot();
-  }
+  // Test hook, only with ?debug in the address
+  if (/[?&]debug\b/.test(location.search)) window.SC = { get R() { return R; }, get state() { return state; }, get traffic() { return traffic; }, start, step, render: () => render(1), pause, SUN, EARN, watchPace, get quality() { return quality; } };
 })();

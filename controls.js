@@ -1,138 +1,121 @@
 /* =========================================================================
    SUNSET CHASE — controls.js
-   Unified input layer: keyboard, gamepad, and touch zones.
-   Exposes a single global `Controls` object with a normalized state:
-     { steer: -1..1, accel: 0..1, brake: 0..1, pauseRequested: bool }
-   Other modules poll Controls.state each frame; they never touch DOM
-   input events directly.
+   Keyboard, gamepad and touch, merged into one state the game reads:
+     steer -1..1, gas 0..1, brake 0..1, boost true/false
+   One-off presses (pause, restart, confirm) arrive through on(name, fn).
    ========================================================================= */
 
 const Controls = (() => {
+  const state = { steer: 0, gas: 0, brake: 0, boost: false };
+  const handlers = {};
+  const on = (name, fn) => { handlers[name] = fn; };
+  const fire = (name, arg) => handlers[name] && handlers[name](arg);
+  let lastDevice = 'keys'; // what the player last used; decides the hint wording
 
-  // Normalized live input state, read by game.js every frame.
-  const state = {
-    steer: 0,   // -1 = full left, 1 = full right
-    accel: 0,   // 0..1
-    brake: 0,   // 0..1
-  };
-
-  let pauseRequested = false;
-
-  // ----- Keyboard -----------------------------------------------------
+  // ----- Keyboard ---------------------------------------------------------------
   const keys = new Set();
+  const has = (...codes) => codes.some((c) => keys.has(c));
+  const DRIVE_KEYS = ['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+  let driving = false; // while driving, keys must not scroll or press buttons
 
   window.addEventListener('keydown', (e) => {
+    if (e.target && e.target.tagName === 'INPUT' && e.target.type === 'text') return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    lastDevice = 'keys';
+    if (driving && DRIVE_KEYS.includes(e.code)) e.preventDefault();
+    if (!e.repeat) {
+      if (e.code === 'Escape' || e.code === 'KeyP') fire('pause');
+      if (e.code === 'KeyR') fire('restart');
+      if (e.code === 'KeyM') fire('mute');
+    }
+    if (!driving) {
+      const dir = { ArrowUp: -1, ArrowDown: 1, KeyW: -1, KeyS: 1 }[e.code];
+      if (dir && !(e.target && e.target.type === 'range')) { e.preventDefault(); fire('menuMove', dir); }
+      if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') fire('menuSide', e.code === 'ArrowLeft' ? -1 : 1);
+    }
     keys.add(e.code);
-    if (e.code === 'Escape') pauseRequested = true;
   });
   window.addEventListener('keyup', (e) => keys.delete(e.code));
 
-  // If the window/tab loses focus while a key is held (alt-tab, opening dev
-  // tools, clicking outside the page, etc.), the browser can swallow the
-  // matching 'keyup' event — leaving that key "stuck" in the Set forever,
-  // which reads as the car silently auto-accelerating with nobody touching
-  // the gas. Clearing all held keys (and touch zones) whenever the page
-  // loses focus/visibility guarantees input never gets stuck on.
-  function clearAllInput() {
-    keys.clear();
-    touchState.left = false;
-    touchState.right = false;
-    touchState.accel = false;
-    touchState.brake = false;
-  }
-  window.addEventListener('blur', clearAllInput);
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) clearAllInput();
-  });
-
-  function readKeyboard() {
-    let steer = 0, accel = 0, brake = 0;
-    if (keys.has('ArrowLeft') || keys.has('KeyA')) steer -= 1;
-    if (keys.has('ArrowRight') || keys.has('KeyD')) steer += 1;
-    if (keys.has('ArrowUp') || keys.has('KeyW')) accel = 1;
-    if (keys.has('Space') || keys.has('ArrowDown') || keys.has('KeyS')) brake = 1;
-    return { steer, accel, brake };
-  }
-
-  // ----- Gamepad (optional) -------------------------------------------
-  function readGamepad() {
+  // ----- Gamepad ------------------------------------------------------------------
+  let padPrev = {};
+  function readPad() {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-    for (const gp of pads) {
-      // Some browsers report a "phantom" gamepad slot that exists but isn't
-      // actually connected — skip those so a plugged-in-but-idle or fake
-      // device can't inject phantom accel/steer input.
-      if (!gp || !gp.connected) continue;
-      const steer = Math.abs(gp.axes[0]) > 0.12 ? gp.axes[0] : 0;
-      const accel = gp.buttons[7] ? gp.buttons[7].value : (gp.buttons[0] ? gp.buttons[0].value : 0);
-      const brake = gp.buttons[6] ? gp.buttons[6].value : (gp.buttons[1] ? gp.buttons[1].value : 0);
-      if (steer || accel || brake) return { steer, accel, brake };
+    for (const p of pads) {
+      if (!p || !p.connected) continue;
+      const v = (i) => (p.buttons[i] ? p.buttons[i].value : 0);
+      const hit = (i, name, arg) => { const d = v(i) > 0.5; if (d && !padPrev[i]) { lastDevice = 'pad'; fire(name, arg); } padPrev[i] = d; };
+      hit(9, 'pause'); hit(8, 'restart');
+      if (!driving) { hit(0, 'confirm'); hit(12, 'menuMove', -1); hit(13, 'menuMove', 1); hit(14, 'menuSide', -1); hit(15, 'menuSide', 1); }
+      const ax = p.axes[0] || 0, dz = 0.12;
+      const steer = Math.abs(ax) > dz ? Math.sign(ax) * Math.pow((Math.abs(ax) - dz) / (1 - dz), 1.3) : v(15) - v(14);
+      const r = { steer, gas: Math.max(v(7), v(0)), brake: Math.max(v(6), v(1)), boost: v(2) > 0.5 || v(5) > 0.5 };
+      if (r.steer || r.gas || r.brake || r.boost) { lastDevice = 'pad'; return r; }
     }
     return null;
   }
 
-  // ----- Touch zones ----------------------------------------------------
-  const touchState = { left: false, right: false, accel: false, brake: false };
-
-  function bindTouchZone(el, key) {
-    if (!el) return;
-    const on = (ev) => { ev.preventDefault(); touchState[key] = true; el.classList.add('pressed'); };
-    const off = (ev) => { if (ev) ev.preventDefault(); touchState[key] = false; el.classList.remove('pressed'); };
-    el.addEventListener('touchstart', on, { passive: false });
-    el.addEventListener('touchend', off, { passive: false });
-    el.addEventListener('touchcancel', off, { passive: false });
-    // Mouse fallback for testing on desktop
-    el.addEventListener('mousedown', on);
-    window.addEventListener('mouseup', off);
-  }
-
+  // ----- Touch: slide the left thumb to steer, right thumb for the buttons -----------
+  const RANGE = 58; // pixels of thumb travel for full lock
+  const touch = { id: null, x0: 0, steer: 0, brake: false, boost: false };
   function initTouch() {
-    bindTouchZone(document.getElementById('touch-left'), 'left');
-    bindTouchZone(document.getElementById('touch-right'), 'right');
-    bindTouchZone(document.getElementById('touch-accel'), 'accel');
-    bindTouchZone(document.getElementById('touch-brake'), 'brake');
-  }
-
-  function readTouch() {
-    let steer = 0;
-    if (touchState.left) steer -= 1;
-    if (touchState.right) steer += 1;
-    return {
-      steer,
-      accel: touchState.accel ? 1 : 0,
-      brake: touchState.brake ? 1 : 0,
+    const zone = document.getElementById('touch-steer'), knob = document.getElementById('touch-knob'), base = document.getElementById('touch-base');
+    const box = () => zone.getBoundingClientRect();
+    const move = (e) => {
+      let dx = e.clientX - touch.x0;
+      if (Math.abs(dx) > RANGE) { touch.x0 += dx - Math.sign(dx) * RANGE; dx = Math.sign(dx) * RANGE; } // the centre follows the thumb
+      touch.steer = Math.sign(dx) * Math.pow(Math.abs(dx) / RANGE, 1.15);
+      base.style.left = touch.x0 - box().left + 'px';
+      knob.style.transform = `translate(calc(-50% + ${dx}px), -50%)`;
     };
+    zone.addEventListener('pointerdown', (e) => {
+      if (touch.id !== null) return;
+      lastDevice = 'touch'; touch.id = e.pointerId; touch.x0 = e.clientX;
+      zone.setPointerCapture(e.pointerId);
+      base.style.top = e.clientY - box().top + 'px'; base.classList.add('held'); move(e);
+    });
+    zone.addEventListener('pointermove', (e) => { if (e.pointerId === touch.id) move(e); });
+    const up = (e) => { if (e.pointerId === touch.id) releaseSteer(); };
+    zone.addEventListener('pointerup', up); zone.addEventListener('pointercancel', up);
+    [['touch-brake', 'brake'], ['touch-boost', 'boost']].forEach(([id, key]) => {
+      const el = document.getElementById(id);
+      const set = (v) => (e) => { e.preventDefault(); lastDevice = 'touch'; touch[key] = v; el.classList.toggle('pressed', v); if (v) el.setPointerCapture(e.pointerId); };
+      el.addEventListener('pointerdown', set(true)); el.addEventListener('pointerup', set(false)); el.addEventListener('pointercancel', set(false));
+    });
+    // iOS: stop long-press callouts and double-tap zoom over the controls
+    document.getElementById('touch-controls').addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+  }
+  function releaseSteer() {
+    touch.id = null; touch.steer = 0;
+    const base = document.getElementById('touch-base'), knob = document.getElementById('touch-knob');
+    base.classList.remove('held'); base.style.left = ''; base.style.top = ''; knob.style.transform = '';
   }
 
-  // ----- Frame update: merge all sources --------------------------------
-  // Simple smoothing (lerp) so steering feels analog even from digital keys.
-  function update(dt) {
-    const kb = readKeyboard();
-    const gp = readGamepad();
-    const tc = readTouch();
+  function clear() {
+    keys.clear(); touch.brake = touch.boost = false; releaseSteer();
+    document.querySelectorAll('.touch-btn').forEach((b) => b.classList.remove('pressed'));
+    state.steer = state.gas = state.brake = 0; state.boost = false;
+  }
+  window.addEventListener('blur', () => { clear(); fire('blur'); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { clear(); fire('blur'); } });
 
-    let targetSteer = kb.steer || tc.steer || (gp ? gp.steer : 0);
-    let targetAccel = Math.max(kb.accel, tc.accel, gp ? gp.accel : 0);
-    let targetBrake = Math.max(kb.brake, tc.brake, gp ? gp.brake : 0);
-
-    const lerpSpeed = 6 * dt;
-    state.steer += (targetSteer - state.steer) * Math.min(1, lerpSpeed);
-    state.accel += (targetAccel - state.accel) * Math.min(1, lerpSpeed * 1.5);
-    state.brake += (targetBrake - state.brake) * Math.min(1, lerpSpeed * 1.5);
+  // ----- Merge ----------------------------------------------------------------------
+  let pad = null;
+  function pollPad() { pad = readPad(); }
+  function update(dt, autoGas) {
+    const ks = (has('ArrowRight', 'KeyD') ? 1 : 0) - (has('ArrowLeft', 'KeyA') ? 1 : 0);
+    const analog = touch.steer || (pad ? pad.steer : 0);
+    const target = ks || analog;
+    // Keys ramp up quickly and spring back even faster; analog input is direct.
+    const rate = ks ? (Math.sign(ks) !== Math.sign(state.steer) && state.steer ? 20 : 9) : analog ? 22 : 16;
+    state.steer += (target - state.steer) * Math.min(1, rate * dt);
+    if (!target && Math.abs(state.steer) < 0.01) state.steer = 0;
+    state.brake = Math.max(has('Space', 'ArrowDown', 'KeyS') ? 1 : 0, touch.brake ? 1 : 0, pad ? pad.brake : 0);
+    state.gas = Math.max(has('ArrowUp', 'KeyW') ? 1 : 0, pad ? pad.gas : 0, autoGas ? 1 : 0);
+    state.boost = has('ShiftLeft', 'ShiftRight', 'KeyX') || touch.boost || !!(pad && pad.boost);
   }
 
-  function consumePause() {
-    const p = pauseRequested;
-    pauseRequested = false;
-    return p;
-  }
+  function vibrate(p) { if (lastDevice === 'touch' && navigator.vibrate) navigator.vibrate(p); }
 
-  function requestPause() { pauseRequested = true; }
-
-  return {
-    state,
-    update,
-    initTouch,
-    consumePause,
-    requestPause,
-  };
+  return { state, on, update, pollPad, clear, initTouch, vibrate, setDriving(v) { driving = v; }, get device() { return lastDevice; } };
 })();
