@@ -24,7 +24,8 @@ const Controls = (() => {
     lastDevice = 'keys';
     if (driving && DRIVE_KEYS.includes(e.code)) e.preventDefault();
     if (!e.repeat) {
-      if (e.code === 'Escape' || e.code === 'KeyP') fire('pause');
+      if (e.code === 'Escape') fire('back');
+      if (e.code === 'KeyP') fire('pause');
       if (e.code === 'KeyR') fire('restart');
       if (e.code === 'KeyM') fire('mute');
     }
@@ -46,7 +47,7 @@ const Controls = (() => {
       const v = (i) => (p.buttons[i] ? p.buttons[i].value : 0);
       const hit = (i, name, arg) => { const d = v(i) > 0.5; if (d && !padPrev[i]) { lastDevice = 'pad'; fire(name, arg); } padPrev[i] = d; };
       hit(9, 'pause'); hit(8, 'restart');
-      if (!driving) { hit(0, 'confirm'); hit(12, 'menuMove', -1); hit(13, 'menuMove', 1); hit(14, 'menuSide', -1); hit(15, 'menuSide', 1); }
+      if (!driving) { hit(0, 'confirm'); hit(1, 'back'); hit(12, 'menuMove', -1); hit(13, 'menuMove', 1); hit(14, 'menuSide', -1); hit(15, 'menuSide', 1); }
       const ax = p.axes[0] || 0, dz = 0.12;
       const steer = Math.abs(ax) > dz ? Math.sign(ax) * Math.pow((Math.abs(ax) - dz) / (1 - dz), 1.3) : v(15) - v(14);
       const r = { steer, gas: Math.max(v(7), v(0)), brake: Math.max(v(6), v(1)), boost: v(2) > 0.5 || v(5) > 0.5 };
@@ -76,12 +77,14 @@ const Controls = (() => {
     });
     zone.addEventListener('pointermove', (e) => { if (e.pointerId === touch.id) move(e); });
     const up = (e) => { if (e.pointerId === touch.id) releaseSteer(); };
-    zone.addEventListener('pointerup', up); zone.addEventListener('pointercancel', up);
+    zone.addEventListener('pointerup', up); zone.addEventListener('pointercancel', up); zone.addEventListener('lostpointercapture', up);
     [['touch-brake', 'brake'], ['touch-boost', 'boost']].forEach(([id, key]) => {
       const el = document.getElementById(id);
       const set = (v) => (e) => { e.preventDefault(); lastDevice = 'touch'; touch[key] = v; el.classList.toggle('pressed', v); if (v) el.setPointerCapture(e.pointerId); };
-      el.addEventListener('pointerdown', set(true)); el.addEventListener('pointerup', set(false)); el.addEventListener('pointercancel', set(false));
+      el.addEventListener('pointerdown', set(true)); el.addEventListener('pointerup', set(false)); el.addEventListener('pointercancel', set(false)); el.addEventListener('lostpointercapture', set(false));
     });
+    document.addEventListener('gesturestart', (e) => { if (driving) e.preventDefault(); }); // no pinching mid-drive
+    document.addEventListener('contextmenu', (e) => { if (driving) e.preventDefault(); });
     // iOS: stop long-press callouts and double-tap zoom over the controls
     document.getElementById('touch-controls').addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
   }
@@ -96,8 +99,10 @@ const Controls = (() => {
     document.querySelectorAll('.touch-btn').forEach((b) => b.classList.remove('pressed'));
     state.steer = state.gas = state.brake = 0; state.boost = false;
   }
-  window.addEventListener('blur', () => { clear(); fire('blur'); });
-  document.addEventListener('visibilitychange', () => { if (document.hidden) { clear(); fire('blur'); } });
+  // Losing focus only lets go of the keys, or one could stay stuck. Pausing waits
+  // until the page is really hidden: focus also moves for a click on another window.
+  window.addEventListener('blur', clear);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { clear(); fire('hidden'); } });
 
   // ----- Merge ----------------------------------------------------------------------
   let pad = null;
@@ -107,7 +112,7 @@ const Controls = (() => {
     const analog = touch.steer || (pad ? pad.steer : 0);
     const target = ks || analog;
     // Keys ramp up quickly and spring back even faster; analog input is direct.
-    const rate = ks ? (Math.sign(ks) !== Math.sign(state.steer) && state.steer ? 20 : 9) : analog ? 22 : 16;
+    const rate = ks ? (Math.sign(ks) !== Math.sign(state.steer) && state.steer ? 20 : 12) : analog ? 22 : 16;
     state.steer += (target - state.steer) * Math.min(1, rate * dt);
     if (!target && Math.abs(state.steer) < 0.01) state.steer = 0;
     state.brake = Math.max(has('Space', 'ArrowDown', 'KeyS') ? 1 : 0, touch.brake ? 1 : 0, pad ? pad.brake : 0);

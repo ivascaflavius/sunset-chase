@@ -2,17 +2,27 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="theme-color" content="#14062b" />
+<meta name="description" content="A synthwave arcade drive in your browser. Your speed holds the sun up: reach the ocean before dark." />
+<meta property="og:type" content="website" />
+<meta property="og:title" content="Sunset Chase" />
+<meta property="og:description" content="A synthwave arcade drive in your browser. Your speed holds the sun up: reach the ocean before dark." />
+<meta property="og:url" content="https://ivascaflavius.github.io/sunset-chase/" />
+<meta property="og:image" content="https://ivascaflavius.github.io/sunset-chase/art/cover.png" />
+<meta name="twitter:card" content="summary_large_image" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <title>Sunset Chase — A Synthwave Drive</title>
-<link rel="icon" href="assets/icon-sun.svg" />
-<link rel="stylesheet" href="style.css?v=4" />
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
+<link rel="apple-touch-icon" href="icons/icon-180.png" />
+<link rel="manifest" href="manifest.webmanifest" />
+<link rel="stylesheet" href="style.css" />
 </head>
 <body>
+  <script src="errors.js"></script>
   <div id="stage">
-    <canvas id="game-canvas"></canvas>
+    <canvas id="game-canvas" aria-hidden="true"></canvas>
     <div id="fx"></div>
 
     <!-- In-game display: score and distance left, speed right. The sun itself is the time left; the speed turns gold while it rises. -->
@@ -26,6 +36,7 @@
       <div class="hud-speed"><span id="hud-speed">0</span><small>km/h</small><i class="boost-bar"><b id="hud-boost"></b></i></div>
       <div id="fork"><div class="fork-side left"><small>Keep left</small><span id="fork-left"></span></div><div class="fork-side right"><small>Keep right</small><span id="fork-right"></span></div></div>
       <div id="last"><strong>Last light <b id="last-num"></b></strong><span id="last-text"></span><i><b id="last-bar"></b></i></div>
+      <div id="fps" aria-hidden="true"></div>
       <div id="popups" aria-live="off"></div>
       <div id="tip" role="status"></div>
       <div id="banner"><strong id="banner-title"></strong><span id="banner-sub"></span></div>
@@ -46,17 +57,18 @@
           <button data-action="start" data-focus class="btn primary">Drive</button>
           <button data-action="daily" class="btn">Daily road<small id="daily-sub"></small></button>
           <button data-action="garage" class="btn">Garage</button>
-          <div class="btn-row">
+          <div class="btn-row more">
             <button data-action="journey" class="btn small">Journey</button>
             <button data-action="settings" class="btn small">Settings</button>
             <button data-action="help" class="btn small">Controls</button>
+            <button data-action="about" class="btn small">About</button>
           </div>
         </nav>
       </div>
-      <div class="menu-missions"><h2>Missions</h2><ul id="menu-missions" class="missions"></ul></div>
+      <div class="menu-missions"><button data-action="update" class="btn update" hidden>Update<small>A new version is ready</small></button><h2>Missions</h2><ul id="menu-missions" class="missions"></ul></div>
     </section>
 
-    <section id="screen-garage" class="screen dim">
+    <section id="screen-garage" class="screen dim" role="dialog" aria-label="Garage">
       <div class="garage">
         <div class="garage-car">
           <button data-action="prevCar" class="arrow" aria-label="Previous car">‹</button>
@@ -64,6 +76,7 @@
           <button data-action="nextCar" class="arrow" aria-label="Next car">›</button>
         </div>
         <div class="garage-info">
+          <div class="scroll">
           <h2 id="car-name"></h2>
           <p id="car-blurb"></p>
           <ul id="car-stats" class="bars"></ul>
@@ -71,53 +84,85 @@
           <input id="plate-input" type="text" maxlength="7" autocomplete="off" spellcheck="false" />
           <div id="plate-colors" class="swatches"></div>
           <div id="plate-icons" class="swatches"></div>
+          </div>
           <button data-action="back" data-focus class="btn primary">Done</button>
         </div>
       </div>
     </section>
 
-    <section id="screen-journey" class="screen dim">
+    <section id="screen-journey" class="screen dim" role="dialog" aria-label="Journey">
       <div class="panel">
         <h2>Journey</h2>
-        <ul id="journey-stats" class="stats"></ul>
-        <ul id="journey-awards" class="awards"></ul>
+        <div class="scroll">
+          <ul id="journey-stats" class="stats"></ul>
+          <ul id="journey-awards" class="awards"></ul>
+        </div>
         <button data-action="back" data-focus class="btn primary">Back</button>
       </div>
     </section>
 
-    <section id="screen-settings" class="screen dim">
+    <section id="screen-settings" class="screen dim" role="dialog" aria-label="Settings">
       <div class="panel">
         <h2>Settings</h2>
+        <div class="scroll">
         <label class="line">Music<input id="set-music" type="range" min="0" max="100" /></label>
         <label class="line">Effects<input id="set-sfx" type="range" min="0" max="100" /></label>
         <label class="line">Accelerate automatically<input id="set-autogas" type="checkbox" /></label>
         <div class="line wrap">Visual filter<div id="filter-row" class="chips"></div></div>
+        <h3>Graphics</h3>
+        <div class="line wrap" role="group" aria-label="Quality">Quality<div id="quality-row" class="chips"></div><p id="quality-note" role="status"></p></div>
+        <label class="line">Limit to 60 frames a second<input id="set-cap" type="checkbox" /></label>
+        <label class="line">Show frame rate<input id="set-fps" type="checkbox" /></label>
+        <h3>Game</h3>
         <button data-action="fullscreen" class="btn small">Full screen</button>
+        <button data-action="install" class="btn small" hidden>Install the game</button>
+        </div>
         <button data-action="back" data-focus class="btn primary">Done</button>
       </div>
     </section>
 
-    <section id="screen-help" class="screen dim">
+    <section id="screen-help" class="screen dim" role="dialog" aria-label="Controls">
       <div class="panel">
         <h2>Controls</h2>
+        <div class="scroll">
         <table class="keys">
           <tr><th></th><th>Keyboard</th><th>Gamepad</th><th>Touch</th></tr>
           <tr><td>Steer</td><td>← → or A D</td><td>Left stick</td><td>Slide left thumb</td></tr>
           <tr><td>Gas</td><td>↑ or W</td><td>Right trigger</td><td>Automatic</td></tr>
           <tr><td>Brake / drift</td><td>Space or ↓</td><td>Left trigger</td><td>DRIFT button</td></tr>
           <tr><td>Boost</td><td>Shift or X</td><td>X</td><td>BOOST button</td></tr>
-          <tr><td>Pause</td><td>Esc</td><td>Start</td><td>Pause button</td></tr>
+          <tr><td>Pause</td><td>Esc or P</td><td>Start</td><td>Pause button</td></tr>
           <tr><td>Restart</td><td>R</td><td>Back</td><td></td></tr>
         </table>
         <p>Your speed holds the sun up. Cruising, it sinks slowly. Boosting lifts it. Crashing, leaving the road or crawling lets it drop. Near misses, drifts, clean corners and checkpoints fill the boost. Reach the ocean after 10 km.</p>
+        <p>Other cars blink on the side they are about to move to, with arrows on the road, for two seconds before they change lane.</p>
+        </div>
         <button data-action="back" data-focus class="btn primary">Back</button>
       </div>
     </section>
 
-    <section id="screen-pause" class="screen dim">
+    <section id="screen-about" class="screen dim" role="dialog" aria-label="About">
+      <div class="panel">
+        <h2>About</h2>
+        <div class="scroll">
+          <p>An idea by Flavius Ivașca, expanded and built using AI.</p>
+          <div class="btn-row">
+            <a class="btn small" href="https://github.com/ivascaflavius" target="_blank" rel="noopener">Flavius on GitHub</a>
+            <a class="btn small" href="https://github.com/ivascaflavius/sunset-chase" target="_blank" rel="noopener">Source code</a>
+          </div>
+          <p>Your records and settings stay on this device. Nothing about you is collected or sent anywhere.</p>
+          <p>Every car, tree and sound is made by the game's own code. There are no outside pictures, fonts, sounds or libraries.</p>
+          <p>Free to use, change and share under the <a href="LICENSE" target="_blank" rel="noopener">MIT license</a>.</p>
+          <p id="about-version"></p>
+        </div>
+        <button data-action="back" data-focus class="btn primary">Back</button>
+      </div>
+    </section>
+
+    <section id="screen-pause" class="screen dim" role="dialog" aria-label="Paused">
       <div class="panel">
         <h2>Paused</h2>
-        <ul id="pause-missions" class="missions"></ul>
+        <div class="scroll"><ul id="pause-missions" class="missions"></ul></div>
         <button data-action="resume" data-focus class="btn primary">Resume</button>
         <div class="btn-row">
           <button data-action="restart" class="btn small">Restart</button>
@@ -136,14 +181,16 @@
       </div>
     </section>
 
-    <section id="screen-gameover" class="screen dim">
+    <section id="screen-gameover" class="screen dim" role="dialog" aria-label="Results">
       <div class="panel results">
         <p id="over-reason"></p>
         <div id="over-score"></div>
         <p id="over-best"></p>
+        <div class="scroll">
         <ul id="over-stats" class="cells"></ul>
         <ul id="over-missions" class="missions"></ul>
         <p id="over-note"></p>
+        </div>
         <button data-action="restart" data-focus class="btn primary">Drive again</button>
         <div class="btn-row">
           <button data-action="garage" class="btn small">Garage</button>
@@ -152,16 +199,21 @@
       </div>
     </section>
 
-    <div id="portrait" hidden><div class="phone"></div><p>Turn your phone sideways to drive</p></div>
+    <div id="portrait" hidden><div class="phone"></div><p>Turn your device sideways to drive</p><button data-action="menu" class="btn small">Main menu</button></div>
   </div>
 
-  <script src="util.js?v=4"></script>
-  <script src="controls.js?v=4"></script>
-  <script src="audio.js?v=4"></script>
-  <script src="car.js?v=4"></script>
-  <script src="sprites.js?v=4"></script>
-  <script src="world.js?v=4"></script>
-  <script src="ui.js?v=4"></script>
-  <script src="game.js?v=4"></script>
+  <script src="version.js"></script>
+  <script src="util.js"></script>
+  <script src="controls.js"></script>
+  <script src="audio.js"></script>
+  <script src="car.js"></script>
+  <script src="sprites.js"></script>
+  <script src="world.js"></script>
+  <script src="handling.js"></script>
+  <script src="quality.js"></script>
+  <script src="navigation.js"></script>
+  <script src="updates.js"></script>
+  <script src="ui.js"></script>
+  <script src="game.js"></script>
 </body>
 </html>

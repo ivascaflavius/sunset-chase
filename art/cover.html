@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<!-- The cover picture, drawn by the game itself. Serve the project folder, open
+     this at 1280 × 640 and photograph it to art/cover.png. -->
+<html lang="en"><head><meta charset="UTF-8"><title>Cover</title><link rel="stylesheet" href="../style.css">
+<style>
+  #cover { position: absolute; inset: 0; width: 1280px; height: 640px; }
+  .logo { position: absolute; left: 64px; top: 54px; font-size: 148px; }
+  p { position: absolute; left: 70px; top: 330px; font: 600 28px/1.35 var(--body); text-shadow: 0 2px 10px #14062b; }
+</style></head>
+<body><canvas id="cover" width="1280" height="640"></canvas>
+<h1 class="logo"><span>Sunset</span><span>Chase</span></h1><p>Your speed holds the sun up.<br>Reach the ocean before dark.</p>
+<script src="../util.js"></script><script src="../car.js"></script><script src="../sprites.js"></script><script src="../world.js"></script>
+<script>
+  World.reset(7);
+  const ctx = document.getElementById('cover').getContext('2d'), d = World.SEG * 40;
+  for (let i = 0; i < 60; i++) World.update(1 / 60, d, 0);
+  const car = (ahead, x, spec, id, o) => ({ d: d + ahead, x, branch: 0, draw: (c, sx, sy, m, haze, road, view) => CarArt.draw(c, spec, id, sx, sy, m, { yaw: road, view, dpr: 2, ...o }) });
+  const T = CarArt.TRAFFIC_CARS;
+  World.render(ctx, 1280, 640, { dist: d, x: 0.5, camX: 0.1, depth: 0.76, sun: 0.62, flow: 0.4, sunStyle: 'classic', night: 0, speed01: 1, low: 0 }, [
+    car(0, 0.42, CarArt.PLAYER_CARS.testarossa, 'testarossa', { yaw: 0.1, view: 0, plate: { text: 'SUNSET1', color: '#ffffff', icon: '🌴' } }),
+    car(3600, 0, T.taxi, 'taxi', { color: '#f2b632', signal: -1 }), car(6500, 0.667, T.van, 'van', { color: '#3fae94' }), car(9500, -0.667, T.truck, 'truck', { color: '#d9d2e6' }),
+  ]);
+</script></body></html>

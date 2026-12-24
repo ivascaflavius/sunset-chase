@@ -45,7 +45,7 @@ const UI = (() => {
   function defaults() {
     return {
       plate: { text: 'SUNSET1', color: PLATE_COLORS[0], icon: PLATE_ICONS[0] },
-      settings: { music: 0.7, sfx: 0.8, muted: false, filter: 'none', car: 'testarossa', autoGas: isTouch() },
+      settings: { music: 0.7, sfx: 0.8, muted: false, filter: 'none', car: 'testarossa', autoGas: isTouch(), graphics: { ...Quality.DEFAULTS } },
       bestDistanceKm: 0, bestScore: 0, bestCombo: 1, lifetimeKm: 0, runs: 0, zonesEverVisited: [], achievements: [],
       oceans: 0, bestOceanTime: 0, stars: 0, levels: {}, missions: [], cars: ['testarossa'], tutorialDone: false, daily: null,
     };
@@ -56,6 +56,7 @@ const UI = (() => {
     try { old = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { /* unreadable save: start fresh */ }
     save = Object.assign({}, d, old);
     save.settings = Object.assign({}, d.settings, old && old.settings);
+    save.settings.graphics = { ...Quality.DEFAULTS, ...save.settings.graphics };
     save.plate = Object.assign({}, d.plate, old && old.plate);
     if (old && old.settings && old.settings.soundOn === false) { save.settings.muted = true; delete save.settings.soundOn; }
     if (!CarArt.PLAYER_CARS[save.settings.car]) save.settings.car = 'testarossa';
@@ -121,15 +122,19 @@ const UI = (() => {
     if (!keepTrail) trail = [];
     current = name;
     document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('active', s.id === 'screen-' + name));
-    if (name === 'menu') renderMenu();
+    if (name === 'menu') { renderMenu(); if (!document.hidden) Updates.look(); }
     if (name === 'garage') renderGarage();
     if (name === 'journey') renderJourney();
     if (name === 'settings') renderSettings();
+    if (name === 'about') $('about-version').textContent = 'Version ' + APP_VERSION;
+    orientation();
     if (!name) { if (document.activeElement) document.activeElement.blur(); return; }
     // Wait a moment on the results, so a held key doesn't press the button
     const focus = () => { if (current === name) { const b = document.querySelector(`#screen-${name} [data-focus]`); if (b) b.focus({ preventScroll: true }); } };
     if (name === 'gameover') setTimeout(focus, 700); else focus();
   }
+  const depth = () => trail.length;
+  const covered = () => ['journey', 'settings', 'help', 'about'].includes(current); // nothing moves behind these
   function open(name) { trail.push(current); showScreen(name, true); }
   // Returns true if there was a previous screen to go back to.
   function back() { if (!trail.length) return false; const to = trail.pop(); persist(); showScreen(to, true); return true; }
@@ -137,7 +142,8 @@ const UI = (() => {
   const ACTIONS = {
     start: () => fire('start'), daily: () => fire('daily'), restart: () => fire('restart'), pause: () => fire('pause'), resume: () => fire('resume'), menu: () => fire('menu'),
     night: () => fire('night'), finish: () => fire('finish'),
-    garage: () => open('garage'), journey: () => open('journey'), settings: () => open('settings'), help: () => open('help'), back,
+    garage: () => open('garage'), journey: () => open('journey'), settings: () => open('settings'), help: () => open('help'), about: () => open('about'), back,
+    install, update,
     prevCar: () => menuSide(-1), nextCar: () => menuSide(1), fullscreen,
   };
   function fullscreen() {
@@ -224,11 +230,38 @@ const UI = (() => {
     const row = $('filter-row'); row.innerHTML = '';
     FILTERS.forEach(([id, label]) => {
       const b = document.createElement('button');
-      b.textContent = label; b.className = 'chip' + (s.filter === id ? ' selected' : '');
-      b.addEventListener('click', () => { s.filter = id; persist(); applyFilter(); fire('click'); [...row.children].forEach((o) => o.classList.toggle('selected', o === b)); });
+      b.textContent = label; b.className = 'chip' + (s.filter === id ? ' selected' : ''); b.setAttribute('aria-pressed', s.filter === id);
+      b.addEventListener('click', () => { s.filter = id; persist(); applyFilter(); fire('click'); [...row.children].forEach((o) => { o.classList.toggle('selected', o === b); o.setAttribute('aria-pressed', o === b); }); });
       row.append(b);
     });
+    renderGraphics();
   }
+  // ----- Graphics -----------------------------------------------------------------
+  const LEVEL_NAMES = [['auto', 'Auto'], ['high', 'High'], ['medium', 'Medium'], ['low', 'Low']];
+  const LEVEL_NOTES = { high: 'Sharpest picture and every effect.', medium: 'A slightly softer picture, easier on the battery.', low: 'For slower devices: softer, without extra light effects.' };
+  let level = () => 'high'; // what's in use now; game.js knows
+  function renderGraphics() {
+    const g = save.settings.graphics, row = $('quality-row'); row.innerHTML = '';
+    LEVEL_NAMES.forEach(([id, label]) => {
+      const b = document.createElement('button');
+      b.textContent = label; b.className = 'chip' + (g.mode === id ? ' selected' : ''); b.setAttribute('aria-pressed', g.mode === id);
+      b.addEventListener('click', () => { g.mode = id; persist(); fire('graphics'); fire('click'); renderGraphics(); row.children[LEVEL_NAMES.findIndex((l) => l[0] === id)].focus(); });
+      row.append(b);
+    });
+    const now = level();
+    $('quality-note').textContent = g.mode === 'auto' ? `Picks what runs smoothly. Now using ${now[0].toUpperCase() + now.slice(1)}.` : LEVEL_NOTES[g.mode];
+    $('set-cap').checked = g.cap; $('set-fps').checked = g.fps;
+  }
+  function fps(text) { set('fps', text); }
+
+  // ----- Installing and updating ------------------------------------------------------
+  function refreshApp() {
+    document.querySelectorAll('[data-action="install"]').forEach((b) => { b.hidden = !Updates.canInstall(); });
+    document.querySelectorAll('[data-action="update"]').forEach((b) => { b.hidden = !Updates.ready(); });
+  }
+  async function install() { if (await Updates.install() === 'by hand') toast('Add to your Home Screen', 'Open the Share menu, then Add to Home Screen'); }
+  async function update() { if (!await Updates.apply()) toast('Another tab is open', 'Close the other Sunset Chase tab, then update'); }
+
   function applyFilter() { $('stage').className = save.settings.filter === 'none' ? '' : 'filter-' + save.settings.filter; }
   function toggleMute() { save.settings.muted = !save.settings.muted; persist(); toast(save.settings.muted ? 'Sound off' : 'Sound on', ''); if (current === 'settings') renderSettings(); }
 
@@ -304,9 +337,10 @@ const UI = (() => {
 
   // ----- Start-up --------------------------------------------------------------------------------------------
   function orientation() {
+    // Menus work both ways up. Only the road needs a wide screen.
     const p = isTouch() && window.innerHeight > window.innerWidth;
-    $('portrait').hidden = !p;
-    if (p) fire('portrait');
+    if (p && !current) fire('portrait'); // pauses, which brings up the pause screen
+    $('portrait').hidden = !(p && (!current || current === 'pause'));
   }
   function init() {
     load(); applyFilter();
@@ -320,12 +354,14 @@ const UI = (() => {
       $('set-' + k).addEventListener('change', () => fire('click'));
     });
     $('set-autogas').addEventListener('change', (e) => { save.settings.autoGas = e.target.checked; persist(); fire('click'); });
+    [['cap', 'set-cap'], ['fps', 'set-fps']].forEach(([k, id]) => $(id).addEventListener('change', (e) => { save.settings.graphics[k] = e.target.checked; persist(); fire('graphics'); fire('click'); }));
     $('plate-input').addEventListener('input', (e) => { save.plate.text = e.target.value.toUpperCase().slice(0, 7); persist(); });
     $('plate-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') e.target.blur(); });
     if (!document.documentElement.requestFullscreen) document.querySelectorAll('[data-action="fullscreen"]').forEach((b) => { b.hidden = true; });
-    window.addEventListener('resize', orientation); orientation();
+    window.addEventListener('resize', orientation);
+    Updates.start(refreshApp); refreshApp();
     showScreen('menu');
   }
 
-  return { init, on, back, showScreen, showPause, showGameOver, showArrive, showHud, hud, popup, zoneBanner, toast, tip, tick, recordRun, checkMissions, persist, inGarage: () => current === 'garage', isTouch, toggleMute, menuMove, menuSide, confirm, dailySeed, dailyLabel, dailyGhost, getSave: () => save };
+  return { init, on, back, depth, covered, fps, setLevel(f) { level = f; }, showScreen, showPause, showGameOver, showArrive, showHud, hud, popup, zoneBanner, toast, tip, tick, recordRun, checkMissions, persist, inGarage: () => current === 'garage', isTouch, toggleMute, menuMove, menuSide, confirm, dailySeed, dailyLabel, dailyGhost, getSave: () => save };
 })();

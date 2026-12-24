@@ -245,7 +245,7 @@ const Sprites = (() => {
   }
 
   function get(type, variant, haze) {
-    const key = type + variant + haze;
+    const key = type + variant + haze; // keep() relies on the haze coming last
     let s = cache.get(key);
     if (s) return s;
     const d = DEFS[type];
@@ -266,28 +266,47 @@ const Sprites = (() => {
       c.drawImage(edge, 0, 0);
     }
     const hz = tint(img, haze);
-    s = { img, hz, img2: half(img), hz2: half(hz), wu: d.w * (1 + (pad * 2) / W), hu: d.h * (1 + pad / H) };
+    s = { img, hz, img2: half(img), hz2: half(hz), mist: [], wu: d.w * (1 + (pad * 2) / W), hu: d.h * (1 + pad / H) };
     cache.set(key, s);
     return s;
+  }
+
+  // Most scenery is small and far away. Its haze is mixed in beforehand, in
+  // twelve steps, so each piece is one picture to draw instead of two.
+  function misty(s, step) {
+    if (step <= 0) return s.img2;
+    if (step >= 12) return s.hz2;
+    if (!s.mist[step]) {
+      const t = canvas(s.img2.width, s.img2.height), c = t.getContext('2d');
+      c.drawImage(s.img2, 0, 0); c.globalCompositeOperation = 'source-atop'; c.globalAlpha = step / 12; c.drawImage(s.hz2, 0, 0);
+      s.mist[step] = t;
+    }
+    return s.mist[step];
   }
 
   // Draw at ground point (x, y); k = pixels per world unit; hazeAmt 0..1
   function draw(ctx, type, variant, x, y, k, haze, hazeAmt, flip, alpha = 1) {
     const s = get(type, variant, haze);
     const w = s.wu * k, h = s.hu * k;
-    if (h < 1.2) return;
+    if (h < 1.6) return;
     const small = h < s.img2.height * 0.9;
     ctx.save();
     ctx.translate(x, y);
     if (flip) ctx.scale(-1, 1);
     ctx.globalAlpha = alpha;
-    ctx.drawImage(small ? s.img2 : s.img, -w / 2, -h, w, h);
-    if (hazeAmt > 0.03) { ctx.globalAlpha = alpha * hazeAmt; ctx.drawImage(small ? s.hz2 : s.hz, -w / 2, -h, w, h); }
+    if (small) ctx.drawImage(misty(s, Math.round(hazeAmt * 12)), -w / 2, -h, w, h);
+    else {
+      ctx.drawImage(s.img, -w / 2, -h, w, h);
+      if (hazeAmt > 0.03) { ctx.globalAlpha = alpha * hazeAmt; ctx.drawImage(s.hz, -w / 2, -h, w, h); }
+    }
     ctx.restore();
   }
 
   // Paint a zone's scenery ahead of time so it never stutters mid-drive.
   function warm(types, haze) { types.forEach((t) => { for (let i = 0; i < DEFS[t].n; i++) get(t, i, haze); }); }
 
-  return { DEFS, draw, warm };
+  // Forget the pictures of every zone but these.
+  function keep(hazes) { for (const key of cache.keys()) if (!hazes.some((h) => key.endsWith(h))) cache.delete(key); }
+
+  return { DEFS, draw, warm, keep };
 })();

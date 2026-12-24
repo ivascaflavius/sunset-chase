@@ -14,15 +14,20 @@
   const canvas = document.getElementById('game-canvas');
   const ctx = canvas.getContext('2d', { alpha: false });
   const calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let W = 0, H = 0, quality = 1, dpr = 1;
+  let W = 0, H = 0, dpr = 1;
+  let redraw = true; // the picture was lost or its settings changed: draw it once, even while paused
 
   function resize() {
     W = window.innerWidth; H = window.innerHeight;
-    dpr = Math.min(window.devicePixelRatio || 1, 2) * quality;
+    dpr = Quality.pixelRatio(quality.spec, W, H, window.devicePixelRatio || 1);
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    CarArt.setBudget(quality.spec.cars);
+    level = quality.level; redraw = true;
   }
-  window.addEventListener('resize', resize);
+  const graphics = () => UI.getSave().settings.graphics;
+  let quality, level; // set up once the saved settings are loaded, at the end of this file
+  window.addEventListener('resize', () => { resize(); quality.rest(); });
 
   // ----- Tuning ---------------------------------------------------------------
   const DT = 1 / 60;
@@ -42,7 +47,7 @@
   };
   // How much boost each bit of skill earns (the bar holds 1)
   const EARN = { near: 0.08, razor: 0.13, corner: 0.1, drift: 0.2, pass: 0.012, checkpoint: 0.4 };
-  const SIGNAL = 2, MOVE = 1.5; // seconds a car indicates, then takes to change lane
+  const PER_WIDTH = World.ROAD / UNITS;
   const RESTLESS = { truck: 0, van: 0.5, sedan: 1, coupe: 1.3, taxi: 2.6 }; // how often each type changes lane
   const LANE_X = [-0.667, 0, 0.667];
 
@@ -57,7 +62,7 @@
   let traffic = [], puffs = [];
   let trafficRng = Math.random, nextSpawn = 0;
   let camX = 0, depth = 0.84, shake = 0, clock = 0, flash = 0;
-  let prev = { d: 0, x: 0, camX: 0 };
+  let prev = { d: 0, x: 0, camX: 0, yaw: 0 };
 
   function newRun(seed) {
     runSeed = seed >>> 0;
@@ -67,14 +72,14 @@
     const save = UI.getSave();
     R = {
       car: save.settings.car, stats: CarArt.PLAYER_CARS[save.settings.car].stats,
-      d: START_D, x: 0, v: 0.35, lat: 0, yaw: 0, drift: 0, driftTime: 0, boost: 0.35, boosting: false, wheel: 0, dirt: false,
+      d: START_D, x: 0, v: 0.35, lat: 0, head: 0, aim: 0, yaw: 0, roll: 0, slot: {}, drift: 0, driftTime: 0, boost: 0.35, boosting: false, wheel: 0, dirt: false,
       sun: SUN.start, flow: 0, time: 0, score: 0, combo: 1, comboT: 0, safe: 0, endT: 0, corner: 0, cornerClean: true,
       lost: { crash: 0, dirt: 0, slow: 0 }, hurt: 0, trend: 0, last: 0, lastMax: 0, lastN: 0, arriveT: 0, won: false, night: 0, oceanTime: 0,
       n: { near: 0, pass: 0, drift: 0, corner: 0, combo: 1, boost: 0, stage: 0, clean: 0, cleanRun: 0, score: 0, crashes: 0 },
       trace: [], sides: [], traceT: 0, tip: 0, tipT: 0, steered: 0,
     };
     camX = 0; depth = 0.84; shake = 0; flash = 0;
-    prev = { d: R.d, x: R.x, camX };
+    prev = { d: R.d, x: R.x, camX, yaw: 0 };
   }
 
   function start(newMode) {
@@ -82,7 +87,7 @@
     Audio_.init(); applyVolumes();
     newRun(mode === 'daily' ? UI.dailySeed() : (Math.random() * 4294967296) >>> 0);
     state = 'drive';
-    Controls.clear(); Controls.setDriving(true);
+    Controls.clear(); setDriving(true);
     Audio_.setMode('drive'); Audio_.setZone(World.zone);
     UI.showScreen(null); UI.showHud(true, usesTouch());
     UI.zoneBanner(mode === 'daily' ? 'DAILY ROAD' : 'PALM BEACH', mode === 'daily' ? UI.dailyLabel() : 'Reach the ocean before dark');
@@ -91,21 +96,36 @@
   const autoGas = () => UI.getSave().settings.autoGas;
   function applyVolumes() { const s = UI.getSave().settings; Audio_.setVolumes(s.muted ? 0 : s.music, s.muted ? 0 : s.sfx); }
 
+  function setDriving(on) { Controls.setDriving(on); document.body.classList.toggle('driving', on); if (on) keepLit(); else letDim(); }
+
   function pause() {
     if (state !== 'drive') return;
-    state = 'pause'; Controls.setDriving(false); Audio_.setMode('pause');
+    state = 'pause'; setDriving(false); Audio_.setMode('pause');
     UI.showPause(R);
   }
   function resume() {
     if (state !== 'pause') return;
-    state = 'drive'; Controls.clear(); Controls.setDriving(true); Audio_.setMode('drive'); UI.showScreen(null);
+    state = 'drive'; Controls.clear(); setDriving(true); Audio_.setMode('drive'); UI.showScreen(null); quality.rest();
   }
   function toMenu() {
     if (state === 'pause' || state === 'arrive') finish(true); // a run you leave still counts
-    state = 'menu'; Controls.setDriving(false); Audio_.setMode('menu');
+    state = 'menu'; setDriving(false); Audio_.setMode('menu');
     UI.showHud(false); newRun((Math.random() * 1e9) >>> 0); R.v = 0.5;
     UI.showScreen('menu');
   }
+
+  // Keep the screen lit while driving. The browser drops this when the page is
+  // hidden, so it's asked for again with every drive and resume.
+  let lit = null;
+  async function keepLit() {
+    if (lit || !navigator.wakeLock || document.hidden) return;
+    try {
+      const got = await navigator.wakeLock.request('screen');
+      if (state !== 'drive' || lit) { got.release(); return; }
+      lit = got; got.addEventListener('release', () => { if (lit === got) lit = null; });
+    } catch (e) { /* low battery, or not allowed: it dims as usual */ }
+  }
+  const letDim = () => { if (lit) lit.release(); };
 
   // ----- Rewards and penalties ------------------------------------------------------
   const gain = (boost) => { R.boost = Math.min(1, R.boost + boost); };
@@ -120,7 +140,7 @@
     UI.popup(label, '+' + p);
   }
   function crash(hard) {
-    R.combo = 1; R.comboT = 0; R.flow = 0; R.n.cleanRun = 0; R.cornerClean = false; R.boosting = false; R.drift = 0;
+    R.combo = 1; R.comboT = 0; R.flow = 0; R.n.cleanRun = 0; R.cornerClean = false; R.boosting = false; R.drift = 0; R.head *= 0.3;
     R.n.crashes++; R.safe = 1.3; R.hurt = 3.5; shake = hard ? 1 : 0.5;
     flash = hard ? 0.5 : 0.2;
     Audio_.fx('crash'); Controls.vibrate(hard ? [60, 30, 90] : 40);
@@ -146,18 +166,19 @@
       if (busy.size >= 2 && !busy.has(lane)) { lane = [...busy][roll < 0.5 ? 0 : 1]; if (roll < 0.45) nextSpawn += 2600; } // then leave room for the open lane to move
       if (traffic.some((t) => t.lane === lane && Math.abs(t.d - d) < 1500)) continue;
       const fork = World.forkDist();
-      traffic.push({ d, x: LANE_X[lane], lane, from: lane, lean: 0, v, cruise: v, type, paint, half: type === 'truck' ? 0.185 : 0.15, branch: d > fork ? (roll < 0.5 ? -1 : 1) : 0, gap: 9, done: false, sig: 0, sigT: 0, wait: (2 + roll * 7) / (RESTLESS[type] || 1), brake: false });
+      traffic.push({ d, x: LANE_X[lane], px: LANE_X[lane], lane, from: lane, side: 0, roll: 0, slot: {}, v, cruise: v, type, paint, half: type === 'truck' ? 0.185 : 0.15, branch: d > fork ? (roll < 0.5 ? -1 : 1) : 0, gap: 9, done: false, sig: 0, sigT: 0, moveT: 0, wait: (0.3 + roll * 5) / (RESTLESS[type] || 1), brake: false });
     }
   }
 
-  // Seconds until you could reach a car, even at full boost
-  const reachIn = (t) => (t.d - R.d - CAR_LEN) / ((1.36 * R.stats.top - t.v) * UNITS);
-  // May this car move to lane nl? Only if it will have finished before you get
-  // there, nobody is in the way, and a lane stays open.
+  // Seconds until you reach a car
+  const reachIn = (t) => Handling.reach((t.d - R.d - CAR_LEN) / UNITS, R.v - t.v);
+  const beside = (t) => t.d < R.d + CAR_LEN * 1.6 && t.d > R.d - CAR_LEN * 2.2;
+  // May this car move to lane nl? Only if you'd have time to see it coming,
+  // nobody is in the way, and a lane stays open.
   function laneFree(t, nl, fork) {
     if (nl < 0 || nl > 2 || Math.abs(t.d - fork) < 14000) return false;
     const elsewhere = t.branch && t.branch !== World.side && t.d < fork;
-    if (!elsewhere && t.d > R.d - 3000 && reachIn(t) < SIGNAL + MOVE + 0.5) return false;
+    if (elsewhere || !Handling.mayIndicate(reachIn(t))) return false;
     const used = new Set([nl]);
     for (const o of traffic) {
       if (o === t || o.branch !== t.branch) continue;
@@ -178,25 +199,37 @@
       let want = t.cruise, held = false;
       for (const o of traffic) if (o !== t && Math.abs(o.x - t.x) < 0.3 && o.d > t.d && o.d - t.d < 1700 && o.branch === t.branch) { want = Math.min(want, o.v * 0.97); held = true; if (t.v > want + 0.01) t.brake = true; }
       // Don't pull level with cars in both other lanes: that would close the road
-      const beside = new Set(); let pace = 9;
-      for (const o of traffic) if (o !== t && o.lane !== t.lane && o.branch === t.branch && o.d > t.d && o.d - t.d < 3200) { beside.add(o.lane); pace = Math.min(pace, o.v); }
-      if (beside.size > 1) want = Math.min(want, pace * 0.95);
+      const level = new Set(); let pace = 9;
+      for (const o of traffic) if (o !== t && o.lane !== t.lane && o.branch === t.branch && o.d > t.d && o.d - t.d < 3200) { level.add(o.lane); pace = Math.min(pace, o.v); }
+      if (level.size > 1) want = Math.min(want, pace * 0.95);
       t.v += (want - t.v) * Math.min(1, dt * 1.6);
       t.d += t.v * UNITS * dt;
       if (before < fork && t.d >= fork) t.branch = t.x < -0.1 ? -1 : t.x > 0.1 ? 1 : (t.wait * 100) % 2 < 1 ? -1 : 1;
 
       // Lane changes: indicate, then ease across. Cars stuck behind a slower one
       // look for a way round sooner; trucks stay put.
+      t.px = t.x;
+      const pushed = t.side;
       if (t.sig) {
         t.sigT += dt;
-        const u = (t.sigT - SIGNAL) / MOVE, x0 = t.x;
-        if (u > 0) t.x = lerp(LANE_X[t.from], LANE_X[t.lane], Util.smooth(u));
-        t.lean = (t.x - x0) / dt;
-        if (u >= 1) { t.sig = 0; t.from = t.lane; t.lean = 0; t.wait = (5 + trafficRng() * 8) / RESTLESS[t.type]; }
-      } else if (RESTLESS[t.type] && (World.stage > 0 || hardness() > 0.06) && (t.wait -= dt * (held ? 3 : 1)) <= 0) {
-        t.wait = 1.2 + trafficRng() * 2;
+        if (!t.moveT) {
+          const say = Handling.decide(t.sigT, t.d > R.d ? reachIn(t) : 9, beside(t));
+          if (say === 'go') t.moveT = dt;
+          else if (say === 'cancel') { t.sig = 0; t.lane = t.from; t.wait = 3; }
+        } else {
+          t.moveT += dt;
+          const u = t.moveT / Handling.MOVE;
+          t.x = lerp(LANE_X[t.from], LANE_X[t.lane], Handling.ease(u));
+          if (u >= 1) { t.sig = 0; t.moveT = 0; t.from = t.lane; t.wait = (4 + trafficRng() * 6) / RESTLESS[t.type]; }
+        }
+        t.side = (t.x - t.px) / dt;
+      } else t.side = 0;
+      // The body leans a little against the turn, and settles again
+      t.roll += (Handling.lean(World.at(t.d).curve, t.v, (t.side - pushed) / dt * 0.6) - t.roll) * Math.min(1, dt * 6);
+      if (!t.sig && RESTLESS[t.type] && (World.stage > 0 || hardness() > 0.06) && reachIn(t) < Handling.FAR + 2 && (t.wait -= dt * (held ? 3 : 1)) <= 0) {
+        t.wait = 0.5 + trafficRng();
         const nl = t.lane + (t.lane === 0 ? 1 : t.lane === 2 ? -1 : trafficRng() < 0.5 ? -1 : 1);
-        if (laneFree(t, nl, fork)) { t.sig = Math.sign(nl - t.lane); t.sigT = 0; t.lane = nl; }
+        if (laneFree(t, nl, fork)) { t.sig = Math.sign(nl - t.lane); t.sigT = 0; t.moveT = 0; t.lane = nl; }
       }
       if (other || state !== 'drive') continue;
 
@@ -249,16 +282,13 @@
     // Drift: brake while turning, then hold the turn
     if (!R.drift && input.brake > 0.4 && Math.abs(input.steer) > 0.4 && R.v > 0.5 && !R.dirt) { R.drift = Math.sign(input.steer); R.driftTime = 0; }
     if (R.drift && (input.steer * R.drift < 0.25 || R.v < 0.42 || R.dirt)) R.drift = 0;
-    let force;
     if (R.drift) {
       R.driftTime += dt; R.n.drift += dt; R.v -= (0.07 - 0.045 * sky.wet) * dt; // wet roads let you slide for longer
-      force = input.steer * (3 + Math.abs(pull) * 0.9);
       const good = Math.abs(g.curve) > 1.4 && Math.sign(g.curve) === R.drift ? 1 : 0.35;
       gain(EARN.drift * good * dt); R.score += 90 * good * R.combo * dt;
       if (R.driftTime > 1.1) { R.driftTime -= 1.1; if (good === 1) { bumpCombo(); award('DRIFT', 100, 0); } }
-    } else force = input.steer * 9 * s.grip * Math.min(1, R.v * 2.4);
-    R.lat += (force * hold - pull * (1 - 0.15 * sky.wet) - R.lat * 8 * hold + sky.gust * 0.95) * dt;
-    R.x += R.lat * dt;
+    }
+    Handling.steer(R, input, { v: R.v, pull, hold, grip: s.grip, gust: sky.gust * 0.95, wet: sky.wet }, dt);
 
     // The dirt slows you and costs sunlight, but it's not the end
     R.dirt = Math.abs(R.x) > 1.04;
@@ -270,8 +300,10 @@
     if (R.dirt) { R.v -= Math.max(0, R.v - 0.4) * 1.1 * dt; R.lat += (Math.random() - 0.5) * 0.12; shake = Math.max(shake, 0.16 * R.v); R.cornerClean = false; }
     R.v = clamp(R.v, 0, 1.5);
 
-    const yaw = R.lat * 0.1 + input.steer * 0.05 + R.drift * 0.2 + g.curve * 0.006;
-    R.yaw += (yaw - R.yaw) * Math.min(1, dt * 9);
+    // Point where the nose aims, further round in a slide
+    const yaw = Handling.angle(R.aim, R.v, PER_WIDTH) + R.drift * 0.2;
+    R.yaw += (yaw - R.yaw) * Math.min(1, dt * (R.drift ? 8 : 18));
+    R.roll += (Handling.lean(g.curve, R.v, R.aim - R.lat) - R.roll) * Math.min(1, dt * 7);
     const before = R.d;
     R.d += R.v * UNITS * dt; R.wheel += R.v * dt * 24;
 
@@ -336,26 +368,26 @@
 
   // After the finish: roll slowly along the coast while the player decides
   function arrive() {
-    state = 'arrive'; Controls.setDriving(false); Audio_.setMode('menu');
+    state = 'arrive'; setDriving(false); Audio_.setMode('menu');
     traffic = []; R.boosting = false; R.drift = 0; R.lat = 0;
     UI.showHud(false); UI.showArrive({ time: R.oceanTime, score: Math.round(R.score) });
   }
   function intoTheNight() {
     if (state !== 'arrive') return;
     state = 'drive'; R.v = 0.6; R.sun = SUN.start; R.lastN = 0; R.safe = 2; nextSpawn = R.d + 15000;
-    Controls.clear(); Controls.setDriving(true); Audio_.setMode('drive');
+    Controls.clear(); setDriving(true); Audio_.setMode('drive');
     UI.showScreen(null); UI.showHud(true, usesTouch());
     UI.zoneBanner('INTO THE NIGHT', 'Now keep the moon up');
   }
   function coast(dt) {
     R.v += ((World.forkDist() - R.d > 30000 ? 0.16 : 0) - R.v) * Math.min(1, dt * 0.8);
-    R.x += (0 - R.x) * Math.min(1, dt); R.yaw += (World.at(R.d).curve * 0.004 - R.yaw) * Math.min(1, dt * 3);
+    R.x += (0 - R.x) * Math.min(1, dt); R.roll *= 1 - Math.min(1, dt * 4); R.yaw += (World.at(R.d).curve * 0.004 - R.yaw) * Math.min(1, dt * 3);
     R.d += R.v * UNITS * dt; R.wheel += R.v * dt * 24;
   }
 
   function step(dt) {
     clock += dt;
-    prev = { d: R.d, x: R.x, camX };
+    prev = { d: R.d, x: R.x, camX, yaw: R.yaw };
     const live = state === 'drive';
     Controls.update(dt, autoGas());
     const input = live ? Controls.state : { steer: 0, gas: 0, brake: 0, boost: false };
@@ -387,7 +419,7 @@
       UI.checkMissions(R.n, (m) => { UI.toast('Mission complete', m); Audio_.fx('mission'); });
       tips(dt, input);
       if (R.arriveT > 0) { R.safe = 1; if ((R.arriveT -= dt) <= 0) arrive(); } else if (daylight(dt)) {
-        R.sun = 0; R.last = 0; state = 'ending'; R.endT = 0; Controls.setDriving(false); Audio_.fx('over'); Audio_.setMode('pause');
+        R.sun = 0; R.last = 0; state = 'ending'; R.endT = 0; setDriving(false); Audio_.fx('over'); Audio_.setMode('pause');
         UI.zoneBanner(R.won ? 'THE MOON HAS SET' : 'THE SUN HAS SET', '');
       }
     } else if (state === 'ending') {
@@ -447,6 +479,7 @@
   }
 
   // ----- Rendering ---------------------------------------------------------------------------------
+  const ghostSlot = {};
   function ghostActor(time) {
     const g = mode === 'daily' && state !== 'menu' && UI.dailyGhost();
     if (!g || !g.trace.length) return null;
@@ -456,15 +489,16 @@
     const st = Math.floor(d / (World.STAGE * World.SEG));
     if (st > World.stage + 1) return null;
     for (let k = 0; k < Math.min(st, World.stage); k++) if (g.sides[k] !== R.sides[k]) return null; // it went another way
-    return { d, x, branch: st > World.stage ? g.sides[st - 1] : 0, draw: (c, sx, sy, m) => { c.globalAlpha = 0.38; CarArt.draw(c, CarArt.PLAYER_CARS[g.car] || CarArt.PLAYER_CARS.testarossa, g.car, sx, sy, m, { yaw: 0, color: '#8ff4ff', dpr }); c.globalAlpha = 1; } };
+    return { d, x, branch: st > World.stage ? g.sides[st - 1] : 0, draw: (c, sx, sy, m, haze, yaw, view) => { c.globalAlpha = 0.38; CarArt.draw(c, CarArt.PLAYER_CARS[g.car] || CarArt.PLAYER_CARS.testarossa, g.car, sx, sy, m, { yaw, view, slot: ghostSlot, color: '#8ff4ff', dpr }); c.globalAlpha = 1; } };
   }
 
+  let playerYaw = 0;
   function drawPlayer(c, sx, sy, m) {
     const save = UI.getSave();
     const spec = CarArt.PLAYER_CARS[R.car];
     const dark = clamp(1 - R.sun * 1.5 + World.inTunnel * 0.6 + World.weather.storm * 0.6 + R.night * 0.7, 0, 1);
     if (dark > 0.05 && state !== 'over') { // headlights
-      c.save(); c.globalCompositeOperation = 'lighter'; c.translate(sx + R.yaw * m * 5, sy - m * 1.7); c.scale(1, 0.42);
+      c.save(); c.globalCompositeOperation = 'lighter'; c.translate(sx + playerYaw * m * 5, sy - m * 1.7); c.scale(1, 0.42);
       const g = c.createRadialGradient(0, 0, 0, 0, 0, m * 2.7);
       g.addColorStop(0, `rgba(255,236,190,${0.3 * dark})`); g.addColorStop(1, 'rgba(255,236,190,0)');
       c.fillStyle = g; c.fillRect(-m * 2.7, -m * 2.7, m * 5.4, m * 5.4); c.restore();
@@ -481,7 +515,7 @@
       });
       c.restore();
     }
-    CarArt.draw(c, spec, R.car, sx, sy + bounce, m, { yaw: R.yaw, brake: state === 'drive' && Controls.state.brake > 0.1, plate: save.plate, tread: R.v < 0.02 ? 0 : Math.floor(R.wheel) % 2, dpr });
+    CarArt.draw(c, spec, R.car, sx, sy + bounce, m, { yaw: playerYaw, roll: R.roll, slot: R.slot, brake: state === 'drive' && Controls.state.brake > 0.1, plate: save.plate, tread: R.v < 0.02 ? 0 : Math.floor(R.wheel) % 2, dpr });
     c.globalAlpha = 1;
     puffs.forEach((p) => {
       const k = p.t / p.life, r = (p.r + (p.spark ? 0 : k * 0.55)) * m;
@@ -494,11 +528,12 @@
 
   // Amber chevrons on the road, showing where an indicating car is about to go
   function laneArrow(c, sx, sy, m, t) {
-    if (m < 5) return;
-    const near = Math.min(1, (m - 5) / 6), sweep = (t.sigT * 2.2) % 1;
+    if (m < 2.5) return;
+    const near = Math.min(1, (m - 2.5) / 2), sweep = (t.sigT * 1.7) % 1;
+    sx += t.sig * m * 0.4; m = Math.max(m, 11); // big enough to notice while there's time to react
     c.lineJoin = 'miter'; c.lineWidth = Math.max(1.5, m * 0.13); c.strokeStyle = '#ffb52e';
     for (let i = 0; i < 3; i++) {
-      const x = sx + t.sig * m * (1.45 + i * 0.6), w = m * 0.3 * t.sig, h = m * 0.2;
+      const x = sx + t.sig * m * (1.0 + i * 0.6), w = m * 0.3 * t.sig, h = m * 0.2;
       c.globalAlpha = near * (0.35 + 0.65 * Math.max(0, 1 - Math.abs(sweep * 3 - i)));
       c.beginPath(); c.moveTo(x - w, sy - h * 1.6); c.lineTo(x, sy - h * 0.7); c.lineTo(x - w, sy + h * 0.3); c.stroke();
     }
@@ -507,16 +542,17 @@
 
   function render(a) {
     const d = lerp(prev.d, R.d, a), x = lerp(prev.x, R.x, a), cx = lerp(prev.camX, camX, a);
+    playerYaw = lerp(prev.yaw, R.yaw, a);
     const low = state === 'drive' && !R.arriveT ? clamp((0.24 - R.sun) / 0.24, 0, 1) : 0;
     const back = (1 - a) * DT * UNITS;
     const actors = [];
     if (state !== 'menu') traffic.forEach((t) => actors.push({
-      d: t.d - t.v * back, x: t.x, branch: t.branch,
-      draw: (c, sx, sy, m, haze, ang) => {
-        const lit = t.sig && Math.floor(t.sigT * 5) % 2 === 0, sky = World.weather, murk = Math.max(sky.fog, sky.dust);
-        if (t.sig && t.sigT < SIGNAL + MOVE * 0.6) laneArrow(c, sx, sy, m, t);
+      d: t.d - t.v * back, x: lerp(t.px, t.x, a), branch: t.branch,
+      draw: (c, sx, sy, m, haze, road, view) => {
+        const lit = t.sig && Handling.blink(t.sigT), sky = World.weather, murk = Math.max(sky.fog, sky.dust);
+        if (t.sig && t.moveT < Handling.MOVE * 0.6) laneArrow(c, sx, sy, m, t);
         c.globalAlpha = Math.max(0.12, 1 - haze * (0.75 + murk * 0.25));
-        CarArt.draw(c, CarArt.TRAFFIC_CARS[t.type], t.type, sx, sy, m, { yaw: clamp(t.lean * 0.3 - ang * 0.55, -0.33, 0.33), color: t.paint, brake: t.brake, signal: lit ? t.sig : 0, glow: Math.max(murk, sky.storm * 0.6, R.night * 0.5) * 0.85, dpr });
+        CarArt.draw(c, CarArt.TRAFFIC_CARS[t.type], t.type, sx, sy, m, { yaw: road + Handling.angle(t.side, t.v, PER_WIDTH), view, roll: t.roll, slot: t.slot, color: t.paint, brake: t.brake, signal: lit ? t.sig : 0, glow: Math.max(murk, sky.storm * 0.6, R.night * 0.5) * 0.85, dpr });
         c.globalAlpha = 1;
       },
     }));
@@ -525,12 +561,13 @@
     if (!UI.inGarage()) actors.push({ d, x, branch: 0, draw: drawPlayer });
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    if (shake > 0 && !calm) ctx.translate((Math.random() - 0.5) * shake * 16, (Math.random() - 0.5) * shake * 10);
+    // Whole pixels, or thin lines show between the strips of road
+    if (shake > 0 && !calm) ctx.translate(Math.round((Math.random() - 0.5) * shake * 16 * dpr) / dpr, Math.round((Math.random() - 0.5) * shake * 10 * dpr) / dpr);
     const save = UI.getSave();
-    const v = World.render(ctx, W, H, { dist: d, x, camX: cx, depth, sun: R.sun, flow: R.flow, sunStyle: R.night > 0.4 ? 'moon' : sunStyle(save.lifetimeKm), night: R.night, calm, speed01: Math.min(1, R.v), low }, actors);
+    const v = World.render(ctx, W, H, { dist: d, x, camX: cx, depth, sun: R.sun, flow: R.flow, sunStyle: R.night > 0.4 ? 'moon' : sunStyle(save.lifetimeKm), night: R.night, calm, speed01: Math.min(1, R.v), low, extras: quality.spec.extras }, actors);
 
     // Speed streaks at the edges
-    const rush = clamp((R.v - 0.9) / 0.4, 0, 1) * (calm ? 0 : 1);
+    const rush = clamp((R.v - 0.9) / 0.4, 0, 1) * (calm || !quality.spec.extras ? 0 : 1);
     if (rush > 0 && state === 'drive') {
       ctx.strokeStyle = `rgba(255,240,250,${0.26 * rush})`; ctx.lineWidth = 1.6; ctx.beginPath();
       for (let i = 0; i < 26; i++) {
@@ -554,46 +591,36 @@
   }
 
   // ----- Loop -----------------------------------------------------------------------------------------
-  let last = 0, acc = 0;
+  let last = 0, acc = 0, fpsAt = 0, broken = false;
+  window.addEventListener('app-broken', () => { broken = true; Audio_.setVolumes(0, 0); });
 
-  // Picture quality. If frames are slow, try drawing fewer pixels. If that
-  // doesn't help, the browser itself is limiting the frame rate (to save
-  // battery, say), so go straight back to full quality.
-  const pace = { sum: 0, n: 0, slow: 0, good: 0, limit: 0, trial: null, wait: 12 };
-  function setQuality(q) { quality = q; resize(); }
-  function watchPace(dt) {
-    if (dt > 0.12) return; // a pause or a hidden tab, not slowness
-    pace.sum += dt;
-    if (++pace.n < 45) return;
-    const avg = pace.sum / pace.n;
-    pace.sum = 0; pace.n = 0;
-    if (pace.trial) {
-      if (avg > pace.trial.before * 0.88) { setQuality(pace.trial.quality); pace.limit = avg; }
-      pace.trial = null; pace.slow = 0;
-      return;
-    }
-    if (pace.limit && avg < pace.limit * 0.8) pace.limit = 0; // the limit was lifted
-    if (avg > 0.0205 && avg > pace.limit * 1.2) {
-      pace.good = 0;
-      if (++pace.slow >= 2 && quality > 0.55) { pace.trial = { quality, before: avg }; pace.wait = Math.min(120, pace.wait * 2); setQuality(Math.max(0.5, quality * 0.65)); }
-    } else {
-      pace.slow = 0;
-      if (quality < 1 && ++pace.good >= pace.wait) { pace.good = 0; setQuality(Math.min(1, quality * 1.25)); }
-    }
+  function showFps(now) {
+    if (now - fpsAt < 1000) return;
+    fpsAt = now;
+    UI.fps(graphics().fps ? `${quality.fps || '…'} fps, ${level}, ${canvas.width} × ${canvas.height}` : '');
   }
+
   function frame(now) {
+    if (broken) return;
     requestAnimationFrame(frame);
+    if (graphics().cap && now - last < 10.5) return; // about 60 a second on faster screens
     Controls.pollPad();
+    nav.refresh();
+    showFps(now);
+    if (quality.level !== level) resize();
     const dt = Math.min(0.1, (now - last) / 1000 || 0);
     last = now;
     UI.tick(now / 1000);
-    if (state === 'pause') { Audio_.update({ running: false, speed: 0, gas: 0, slide: 0, offroad: 0, boost: 0, sun: R.sun, flow: 0, tunnel: 0 }); return; }
-    watchPace(dt);
+    if (state === 'pause') { Audio_.update({ running: false, speed: 0, gas: 0, slide: 0, offroad: 0, boost: 0, sun: R.sun, flow: 0, tunnel: 0 }); still(); return; }
+    if (state === 'menu' && UI.covered()) { still(); return; } // a page covers the road: nothing needs to move
+    quality.frame(dt, W * H);
     CarArt.warmStep(PAINTS);
     acc += dt;
     while (acc >= DT) { step(DT); acc -= DT; if (state === 'pause') { acc = 0; return; } }
     render(acc / DT);
+    redraw = false;
   }
+  function still() { quality.rest(); if (redraw) { redraw = false; render(1); } }
 
   // ----- Wiring ------------------------------------------------------------------------------------------
   UI.on('start', () => start('free'));
@@ -608,18 +635,29 @@
   UI.on('car', () => { if (state === 'menu') R.car = UI.getSave().settings.car; });
   UI.on('click', () => { Audio_.init(); Audio_.fx('click'); });
   UI.on('portrait', pause);
-  Controls.on('pause', () => { if (state === 'drive') pause(); else if (state === 'pause' && !UI.back()) resume(); else if (state !== 'pause') UI.back(); });
+  UI.on('graphics', () => { resize(); quality.rest(); fpsAt = 0; });
+  // One step back: Escape, Back on Android, the edge swipe on iPhones
+  function goBack(action = Navigation.backAction(where())) {
+    ({ close: UI.back, pause, resume, finish: () => finish(false), menu: toMenu }[action] || (() => {}))();
+  }
+  const where = () => ({ state, depth: UI.depth() });
+  const nav = Navigation.create({ where, act: goBack });
+  Controls.on('back', () => goBack());
+  Controls.on('pause', () => { if (state === 'drive') pause(); else if (state === 'pause') goBack(); });
   Controls.on('restart', () => { if (['over', 'drive', 'pause', 'arrive'].includes(state)) { if (state !== 'over') finish(true); start(mode); } });
   Controls.on('mute', () => { UI.toggleMute(); applyVolumes(); });
-  Controls.on('blur', pause);
+  Controls.on('hidden', pause);
   ['menuMove', 'menuSide', 'confirm'].forEach((n) => Controls.on(n, (v) => UI[n](v)));
 
-  UI.init(); Controls.initTouch(); resize(); World.warm(); newRun((Math.random() * 1e9) >>> 0);
+  UI.init(); Controls.initTouch();
+  quality = Quality.create(graphics, UI.persist);
+  UI.setLevel(() => quality.level);
+  resize(); World.warm(); newRun((Math.random() * 1e9) >>> 0);
   // Browsers only allow sound after a tap or key press
   ['pointerdown', 'keydown'].forEach((e) => window.addEventListener(e, () => { Audio_.init(); applyVolumes(); }, { once: true }));
   ['pointerup', 'keydown', 'touchend'].forEach((e) => window.addEventListener(e, () => Audio_.resume(), { passive: true }));
   requestAnimationFrame(frame);
 
   // Test hook, only with ?debug in the address
-  if (/[?&]debug\b/.test(location.search)) window.SC = { get R() { return R; }, get state() { return state; }, get traffic() { return traffic; }, start, step, render: () => render(1), pause, SUN, EARN, watchPace, get quality() { return quality; } };
+  if (/[?&]debug\b/.test(location.search)) window.SC = { get R() { return R; }, get state() { return state; }, get traffic() { return traffic; }, start, step, render: () => render(1), pause, SUN, EARN, get quality() { return quality; } };
 })();

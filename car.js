@@ -12,9 +12,9 @@ const CarArt = (() => {
 
   const EYE_Y = 2.3;      // camera height above the road
   const EYE_D = 6.5;      // camera distance behind the rear bumper
-  const FRAME_W = 3.9;    // metres covered by a frame's width
-  const YAW_STEP = 0.055; // radians between cached frames
-  const MAX_FRAME = 6;    // frames either side of straight ahead
+  const PIVOT = 1.3;      // the point a car turns around, metres ahead of its rear bumper
+  const MAX_YAW = 0.95;   // radians
+  const MAX_VIEW = 0.8;
   const SKY = rgb('#ff9ec4');
   const SUN = rgb('#ffd9a0');
 
@@ -81,17 +81,24 @@ const CarArt = (() => {
   // ---------------------------------------------------------------------
   // Model renderer
   // ---------------------------------------------------------------------
-  function drawModel(ctx, ppm, eyeX, eyeSY, spec, opt) {
-    const yaw = opt.yaw;
-    const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
-    const pivotZ = 1.3;
-    const P = (x, y, z) => {
-      const dz = z - pivotZ;
-      const xr = x * cosY + dz * sinY;
-      const zr = -x * sinY + dz * cosY + pivotZ + EYE_D;
-      const k = (EYE_D / zr) * ppm;
-      return [eyeX + xr * k, eyeSY + (EYE_Y - y) * k];
+  // Two separate things decide what you see of a car: where it points (yaw,
+  // radians, positive to the right) and where it stands (view: how far to the
+  // side per metre of distance). A car driving straight in the next lane has no
+  // yaw: its tail stays square to you, while its flank runs to the horizon.
+  // Gives metres on the picture, from the point where the wheels touch the road.
+  const GROUND_K = EYE_D / (EYE_D + 0.6), GROUND = EYE_Y * GROUND_K;
+  function rig(yaw, view) {
+    const cosY = Math.cos(yaw), sinY = Math.sin(yaw), V = view * EYE_D;
+    return (x, y, z) => {
+      const dz = z - PIVOT;
+      const k = EYE_D / (-x * sinY + dz * cosY + PIVOT + EYE_D);
+      return [(x * cosY + dz * sinY + V) * k - V * GROUND_K, (EYE_Y - y) * k - GROUND];
     };
+  }
+
+  function drawModel(ctx, ppm, ox, oy, spec, opt) {
+    const to = rig(opt.yaw, opt.view || 0);
+    const P = (x, y, z) => { const p = to(x, y, z); return [ox + p[0] * ppm, oy + p[1] * ppm]; };
     const path = (pts) => {
       ctx.beginPath();
       pts.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])));
@@ -120,7 +127,7 @@ const CarArt = (() => {
     };
     const wz = [spec.boxy === 'truck' ? 1.2 : 0.82, len - 1.05];
     const maxW = Math.max(...body.map((s) => s[1]));
-    const side = yaw > 0 ? 1 : -1; // which flank faces the camera
+    const side = opt.yaw > Math.atan(opt.view || 0) ? 1 : -1; // which flank faces the camera
 
     // --- Contact shadow
     const g0 = P(0, 0, len * 0.42);
@@ -424,58 +431,73 @@ const CarArt = (() => {
   }
 
   // ---------------------------------------------------------------------
-  // Frame cache. Pictures of traffic painted ahead of time are kept for good;
-  // the rest (mostly large close-ups) share a budget, oldest out first.
+  // Picture cache. All pictures share one budget, least recently used out first.
   // ---------------------------------------------------------------------
   const cache = new Map();
-  const ready = new Map();
-  const CACHE_PIXELS = 40e6; // about 160 MB of images
+  let budget = 24e6; // pixels, 4 bytes each
   let cached = 0;
+  // Close cars turn in fine steps. Far ones are too small for it to show.
   const SIZES = [20, 40, 80, 160, 320];
-  // Traffic, and anything far away, doesn't need every steering angle.
-  const angleStep = (size, o) => (size === 20 ? 3 : o.plate && size > 40 ? 1 : 2);
+  const YAW_STEP = { 20: 0.16, 40: 0.09, 80: 0.05, 160: 0.032, 320: 0.028 };
+  const VIEW_STEP = { 20: 0.3, 40: 0.16, 80: 0.1, 160: 0.07, 320: 0.07 };
+  let paints = 0; // pictures painted since the last frame
 
-  function describe(id, size, o) {
-    const q = angleStep(size, o);
-    const f = clamp(Math.round(o.yaw / YAW_STEP / q) * q, -MAX_FRAME, MAX_FRAME);
-    const plate = o.plate ? o.plate.text + o.plate.color + o.plate.icon : '';
-    return { f, key: id + '|' + (o.color || '') + '|' + size + '|' + f + '|' + (o.tread || 0) + '|' + plate };
-  }
-  // Returns { img, ax, ay, mw }: a rendered frame, the wheel contact point
-  // within it (0..1) and the width in metres that the image covers.
-  function frame(spec, id, size, o, keep) {
-    const { f, key } = describe(id, size, o);
-    let fr = ready.get(key);
-    if (fr) return fr;
-    fr = cache.get(key);
-    if (fr) { cache.delete(key); cache.set(key, fr); return fr; } // now the most recent
-    const tall = spec.boxy ? 3.6 : 2.15;
-    const img = canvas(FRAME_W * size, tall * size);
-    const eyeSY = img.height - size * 0.3 - GROUND * size;
-    drawModel(img.getContext('2d'), size, img.width / 2, eyeSY, spec, { color: o.color, plate: o.plate, tread: o.tread, yaw: f * YAW_STEP, steer: f / MAX_FRAME });
-    fr = { img, ax: 0.5, ay: 1 - 0.3 / tall, mw: FRAME_W };
-    if (keep) { ready.set(key, fr); return fr; }
-    cache.set(key, fr); cached += img.width * img.height;
+  function trim() {
     for (const [k, old] of cache) {
-      if (cached <= CACHE_PIXELS) break;
+      if (cached <= budget) break;
       cache.delete(k); cached -= old.img.width * old.img.height;
     }
+  }
+  function setBudget(pixels) { budget = pixels; trim(); }
+
+  function paint(spec, size, o, yaw, view) {
+    // Just wide enough for this angle, shadow included
+    const to = rig(yaw, view), len = spec.body[spec.body.length - 1][0], tall = spec.boxy ? 3.6 : 2.15;
+    const half = Math.max(...spec.body.map((s) => s[1]));
+    const mid = to(0, 0, len * 0.42)[0];
+    let x0 = mid - half * 1.35, x1 = mid + half * 1.35;
+    [-half - 0.22, half + 0.22].forEach((x) => [0, spec.boxy ? 3 : 1.2].forEach((y) => [0, len].forEach((z) => { const p = to(x, y, z)[0]; x0 = Math.min(x0, p); x1 = Math.max(x1, p); })));
+    const img = canvas((x1 - x0 + 0.1) * size, tall * size);
+    const ox = (0.05 - x0) * size, oy = img.height - size * 0.3;
+    drawModel(img.getContext('2d'), size, ox, oy, spec, { color: o.color, plate: o.plate, tread: o.tread, yaw, view, steer: clamp(yaw * 3, -1, 1) });
+    return { img, ax: ox / img.width, ay: oy / img.height, mw: img.width / size };
+  }
+
+  // o.slot: an object belonging to this one car. It remembers the picture it
+  // had, so a car never flickers between two angles, and can keep the old one
+  // for a moment when several cars need a new picture in the same frame.
+  function frame(spec, id, size, o) {
+    const yaw = clamp(o.yaw || 0, -MAX_YAW, MAX_YAW), view = clamp(o.view || 0, -MAX_VIEW, MAX_VIEW);
+    const ys = YAW_STEP[size], vs = VIEW_STEP[size], slot = o.slot;
+    const base = id + '|' + (o.color || '') + '|' + (o.tread || 0) + '|' + (o.plate ? o.plate.text + o.plate.color + o.plate.icon : '');
+    if (slot && slot.fr && slot.base === base && slot.size === size && Math.abs(yaw - slot.yaw) < ys * 0.7 && Math.abs(view - slot.view) < vs * 0.7) return slot.fr;
+    const f = Math.round(yaw / ys), g = Math.round(view / vs), key = base + '|' + size + '|' + f + '|' + g;
+    let fr = cache.get(key);
+    if (fr) { cache.delete(key); cache.set(key, fr); } // now the most recent
+    else {
+      if (paints >= 2 && slot && slot.fr && slot.base === base) return slot.fr;
+      paints++;
+      fr = paint(spec, size, o, f * ys, g * vs);
+      cache.set(key, fr); cached += fr.img.width * fr.img.height;
+      trim();
+    }
+    if (slot) Object.assign(slot, { fr, base, size, yaw: f * ys, view: g * vs });
     return fr;
   }
-  const GROUND = EYE_Y * (EYE_D / (EYE_D + 0.6));
 
-  // Paint traffic ahead of time, one picture per call, so none are needed mid-drive.
+  // Paint the common traffic pictures ahead of time, one per call.
   let queue = null;
-  function warmStep(paints) {
+  function warmStep(colors) {
+    paints = 0;
     if (!queue) {
       queue = [];
-      SIZES.slice(0, 4).forEach((size) => Object.entries(paints).forEach(([id, colors]) => colors.forEach((color) => {
-        for (let f = -MAX_FRAME; f <= MAX_FRAME; f += angleStep(size, {})) queue.push([id, size, { color, yaw: f * YAW_STEP }]);
+      SIZES.slice(0, 3).forEach((size) => Object.entries(colors).forEach(([id, list]) => list.forEach((color) => {
+        [-1, 0, 1].forEach((g) => queue.push([id, size, { color, view: g * VIEW_STEP[size] }]));
       })));
       queue.reverse();
     }
     const q = queue.pop();
-    if (q) frame(TRAFFIC_CARS[q[0]], q[0], q[1], q[2], true);
+    if (q) frame(TRAFFIC_CARS[q[0]], q[0], q[1], q[2]);
   }
 
   // ---------------------------------------------------------------------
@@ -494,34 +516,39 @@ const CarArt = (() => {
   function drawLamps(ctx, spec, x, y, pxM, o) {
     const s0 = spec.body[0], [u, down] = LAMPS[spec.tail];
     const ly = spec.tail === 'low' ? s0[2] - down : s0[3] - down;
-    const cosY = Math.cos(o.yaw), sinY = Math.sin(o.yaw), was = ctx.globalAlpha;
+    const to = rig(clamp(o.yaw || 0, -MAX_YAW, MAX_YAW), clamp(o.view || 0, -MAX_VIEW, MAX_VIEW)), was = ctx.globalAlpha;
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     [-1, 1].forEach((sd) => {
       const amber = o.signal === sd;
       const a = amber ? 1 : o.brake ? 0.9 : (o.glow || 0);
       if (a < 0.03) return;
-      const lx = sd * s0[1] * u, k = EYE_D / (EYE_D + 1.3 - lx * sinY - 1.3 * cosY);
-      const px = x + (lx * cosY - 1.3 * sinY) * k * pxM, py = y + ((EYE_Y - ly) * k - GROUND) * pxM;
-      const r = Math.max(amber ? 7 : 4, pxM * (amber ? 0.85 : 0.6));
+      const p = to(sd * s0[1] * u, ly, 0);
+      const px = x + p[0] * pxM, py = y + p[1] * pxM;
+      const r = Math.max(amber ? 11 : 4, pxM * (amber ? 0.95 : 0.6));
       ctx.globalAlpha = Math.max(was, amber ? 0.9 : o.glow || 0) * a;
       ctx.drawImage(glowImage(amber ? '#ffa41f' : '#ff2440'), px - r, py - r, r * 2, r * 2);
-      if (amber) { ctx.fillStyle = '#ffd98a'; const b = Math.max(1.4, pxM * 0.14); ctx.fillRect(px - b, py - b * 0.6, b * 2, b * 1.2); }
+      if (amber) { ctx.fillStyle = '#ffd98a'; const b = Math.max(2, pxM * 0.15); ctx.fillRect(px - b, py - b * 0.6, b * 2, b * 1.2); }
     });
     ctx.restore();
   }
 
   // Draws a vehicle with its wheels at (x, y); pxM = on-screen pixels per metre.
-  // o: { yaw, color, plate, tread, dpr, brake, signal -1/1, glow 0..1 (lights seen through haze) }
+  // o: { yaw, view, roll (body lean, positive to the right), slot, color, plate, tread, dpr, brake,
+  //      signal -1/1, glow 0..1 (lights seen through haze) }
   function draw(ctx, spec, id, x, y, pxM, o) {
     // Render at one of a few fixed sizes, then scale: sharp up close, cheap far away.
     const want = pxM * (o.dpr || 1) * 0.9;
     const size = SIZES.find((s) => s >= want) || 320;
     const fr = frame(spec, id, size, o);
     const w = fr.mw * pxM, h = w * (fr.img.height / fr.img.width);
-    ctx.drawImage(fr.img, x - w * fr.ax, y - h * fr.ay, w, h);
+    if (o.roll) { // a slant from the road up: the body leans, the wheels stay put
+      ctx.save(); ctx.translate(x, y); ctx.transform(1, 0, -o.roll, 1, 0, 0);
+      ctx.drawImage(fr.img, -w * fr.ax, -h * fr.ay, w, h);
+      ctx.restore();
+    } else ctx.drawImage(fr.img, x - w * fr.ax, y - h * fr.ay, w, h);
     if (o.brake || o.signal || o.glow) drawLamps(ctx, spec, x, y, pxM, o);
   }
 
-  return { PLAYER_CARS, TRAFFIC_CARS, draw, warmStep, MAX_YAW: YAW_STEP * MAX_FRAME };
+  return { PLAYER_CARS, TRAFFIC_CARS, draw, warmStep, setBudget, get pixels() { return cached; } };
 })();

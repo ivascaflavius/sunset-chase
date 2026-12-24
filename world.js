@@ -251,6 +251,8 @@ const World = (() => {
     dress(stubEnd, a + STAGE, t, [-1, 1], false);
     landmark(stage, t);
     prepareNext();
+    // Scenery of zones you can't see or reach any more is let go
+    Sprites.keep([...route.slice(-2), choice.left, choice.right].map((z) => THEMES[z].hazeHex));
     const cut = a - 40 - first;
     if (cut > 0) { segs.splice(0, cut); first += cut; }
     return zone;
@@ -407,8 +409,9 @@ const World = (() => {
   // ----- Main render ------------------------------------------------------------------------
   const X = new Float32Array(DRAW + 2), Y = new Float32Array(DRAW + 2), K = new Float32Array(DRAW + 2), O = new Float32Array(DRAW + 2);
 
-  // view: { dist, x, camX, depth, sun (0..1), flow (0..1), sunStyle, speed01, low, detail }
-  // actors: [{ d, x, branch, draw(ctx, sx, sy, pxPerMetre, haze) }]
+  // view: { dist, x, camX, depth, sun (0..1), flow (0..1), sunStyle, speed01, low, extras }
+  // actors: [{ d, x, branch, draw(ctx, sx, sy, pxPerMetre, haze, road, view) }]
+  // road: the way the road points there, in radians. view: how far to the side, per unit of distance.
   function render(ctx, w, h, view, actors) {
     const S = Math.min(w, h * 1.7778) / 2;
     const T = blendTheme(themeA, themeB, smooth(themeT));
@@ -542,6 +545,7 @@ const World = (() => {
     ctx.fillStyle = pal[N].g0; ctx.fillRect(0, hy, w, h - hy);
 
     // --- Far to near, so nearer hills, walls and scenery cover what's behind
+    let top = DRAW; // far edge of the road not yet painted
     for (let n = DRAW - 1; n >= -1; n--) {
       if (n >= 0) {
         const s = seg(base + n);
@@ -552,16 +556,18 @@ const World = (() => {
     }
 
     function drawSegment(n, s) {
-      const y1 = Y[n], y2 = Y[n + 1];
-      const p = tone(n);
-      const k1 = K[n], k2 = K[n + 1];
-      const i = s.i;
-      if (y1 > y2 && y2 < h) {
+      const p = tone(n), i = s.i;
+      // Far away many segments share one row of pixels: gather them into one strip.
+      const far = top, y1 = Y[n], y2 = Y[far];
+      const thin = n > 30 && !s.fork && y1 > y2 && y1 - y2 < 0.8;
+      if (!thin) top = n;
+      if (!thin && y1 > y2 && y2 < h) {
+        const k1 = K[n], k2 = K[far];
         const roads = branches(s) || [0];
-        const c1 = sxAt(n, 0), c2 = sxAt(n + 1, 0);
-        const top = Math.floor(y2), bh = Math.ceil(y1) - top + 1;
+        const c1 = sxAt(n, 0), c2 = sxAt(far, 0);
+        const y0 = Math.floor(y2), bh = Math.ceil(y1) - y0 + 1;
         ctx.fillStyle = (i >> 3) & 1 ? p.g0 : p.g1;
-        ctx.fillRect(0, top, w, bh);
+        ctx.fillRect(0, y0, w, bh);
         if (s.water || s.bridge) {
           // The sea: slow shimmer plus a glittering column under the sun
           const a = s.stage === stage ? smooth(sinceCommit / 1.5) : 1;
@@ -571,7 +577,7 @@ const World = (() => {
           const wc = ripple > 0.62 ? p.w1 : p.w0;
           quad(e1, y1 + 1, w + 9e3, y1 + 1, w + 9e3, y2, e2, y2, wc);
           if (s.bridge) quad(c1 - ROAD * 1.3 * k1, y1 + 1, -9e3, y1 + 1, -9e3, y2, c2 - ROAD * 1.3 * k2, y2, wc);
-          if (ripple > 0.3 && sun > 0.03) {
+          if (ripple > 0.3 && sun > 0.03 && view.extras !== false) {
             ctx.fillStyle = css(sky[3]);
             const near = (y1 - hy) / h;
             for (let q = 0; q < 1 + near * 9; q++) {
@@ -596,13 +602,13 @@ const World = (() => {
         const rum = (i >> 2) & 1 ? p.u0 : p.u1;
         // Overlap neighbours by a pixel so no gaps show, extending the edges
         // along their own slope so they stay straight.
-        const yb = y1 + 1, e1 = 1 / (y1 - y2), e2 = (y2 - top) / (y1 - y2);
+        const yb = y1 + 1, e1 = 1 / (y1 - y2), e2 = (y2 - y0) / (y1 - y2);
         const ca = c1 + (c1 - c2) * e1, ka = k1 + (k1 - k2) * e1, cb = c2 + (c2 - c1) * e2, kb = k2 + (k2 - k1) * e2;
-        const strip = (o, a, b, col) => quad(ca + (o + a * ROAD) * ka, yb, ca + (o + b * ROAD) * ka, yb, cb + (o + b * ROAD) * kb, top, cb + (o + a * ROAD) * kb, top, col);
+        const strip = (o, a, b, col) => quad(ca + (o + a * ROAD) * ka, yb, ca + (o + b * ROAD) * ka, yb, cb + (o + b * ROAD) * kb, y0, cb + (o + a * ROAD) * kb, y0, col);
         if (s.bridge) roads.forEach((o) => strip(o, -1.32, 1.32, p.r1));
         roads.forEach((o) => strip(o, -1.09, 1.09, rum));
         roads.forEach((o) => strip(o, -1, 1, (i >> 4) & 1 ? p.r0 : p.r1));
-        if (n < 150) {
+        if (n < 150) { // one shape each: a single path for all of them measured slower
           roads.forEach((o) => {
             const merging = roads.length > 1 && s.split < 1;
             if (!merging || o === roads[0]) strip(o, -0.965, -0.935, p.l);
@@ -708,13 +714,18 @@ const World = (() => {
       if (z < 90) return;
       const k = (depth / z) * S, s = seg(base + n);
       if (!s) return;
-      let off = a.x * ROAD;
-      if (a.branch && s.fork) {
-        if (s.stage > stage) off += a.branch * s.split * ROAD;
-        else if (a.branch !== side) off += branches(s)[1];
-      }
-      const wxp = lerp(X[n], X[n + 1], f) + lerp(O[n], O[n + 1], f) + off - ps - camW;
-      a.draw(ctx, w / 2 + wxp * k, hy - (yAt(a.d) - camY) * (k / S) * h / 2, k * UNITS_PER_M, tone(n).k, Math.atan2(wxp, z + 900));
+      // Middle of this car's road at a segment
+      const middle = (i, g) => {
+        let c = X[i] + O[i];
+        if (a.branch && g && g.fork) {
+          if (g.stage > stage) c += a.branch * g.split * ROAD;
+          else if (a.branch !== side) c += branches(g)[1];
+        }
+        return c;
+      };
+      const m0 = middle(n, s), m1 = middle(n + 1, seg(base + n + 1));
+      const wxp = lerp(m0, m1, f) + a.x * ROAD - ps - camW;
+      a.draw(ctx, w / 2 + wxp * k, hy - (yAt(a.d) - camY) * (k / S) * h / 2, k * UNITS_PER_M, tone(n).k, Math.atan2(m1 - m0, SEG), wxp / (z + 250));
     }
 
     // --- Storm gloom, lifted for a moment by each lightning flash
@@ -725,7 +736,7 @@ const World = (() => {
 
     // --- Light on the road: the low sun shining back at us
     const open = 1 - tunnelIn;
-    if (open > 0.05 && sun > 0.02) {
+    if (open > 0.05 && sun > 0.02 && view.extras !== false) {
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       ctx.translate(sx, hy); ctx.scale(1, 1.5 + rain);
