@@ -1,0 +1,59 @@
+# Runs the tests on every push, and publishes main to GitHub Pages if they pass.
+# Needs Settings > Pages > Source set to "GitHub Actions".
+name: Test and publish
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm test
+
+  publish:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url || steps.again.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      # `npm test` checks that nothing the app needs is missing from this line.
+      - run: mkdir _site && cp -r index.html style.css manifest.webmanifest sw.js LICENSE *.js icons _site/ && mkdir _site/art && cp art/cover.png _site/art/
+      # Every publish is a new build, so open copies notice the update.
+      - run: sed -i "s/const BUILD = 'dev'/const BUILD = '${GITHUB_SHA}'/" _site/sw.js && grep -q "$GITHUB_SHA" _site/sw.js
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+      # GitHub sometimes needs a moment before it can find what was just uploaded,
+      # so a deploy that fails gets one more try.
+      - id: deploy
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+      - if: steps.deploy.outcome == 'failure'
+        run: sleep 30
+      - id: again
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v5
